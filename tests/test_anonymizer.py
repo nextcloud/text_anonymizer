@@ -124,10 +124,14 @@ def test_contains_pii_counts_an_identifier_a_url_hides(monkeypatch):
     # Presidio drops a match contained in another whatever the scores, so a URL would hide the entity it holds.
     cases = [
         # The entity scores higher than the URL, so the URL is left out of the resolution and the entity counts.
+        # With a context word before it Presidio lifts the phone to 0.75.
         ("https://example.com/call/555-123-4567", "PHONE_NUMBER", "555-123-4567", 0.75, True),
         ("https://example.com/users/jane.doe", "PERSON", "jane.doe", 0.85, True),
         # The entity scores lower than the URL, as a weak match on an order number does: the URL keeps hiding it.
         ("https://example.com/orders/123456789", "US_BANK_NUMBER", "123456789", 0.05, False),
+        # A phone at its base score of 0.40 does not outscore the URL: the limit of the gate, as a 10-digit order
+        # number scores the same.
+        ("https://example.com/call/555-123-4567", "PHONE_NUMBER", "555-123-4567", 0.40, False),
         # A type that does not identify never takes the URL out of the resolution.
         ("https://example.com/posts/2023/05/12", "DATE_TIME", "2023/05/12", 0.85, False),
         # An entity on the same span as the URL: the higher score wins, as for the other tasks.
@@ -215,5 +219,8 @@ class TestWithSpacyModel:
         # The URL does not hide the email address Presidio is more confident of, but keeps hiding a weak match.
         assert anonymizer.contains_pii("Profile: https://crm.example.com/contact?email=jane.doe@corp.com") is True
         assert anonymizer.contains_pii("See https://example.com/orders/123456789 now.") is False
+        # A phone at its base score of 0.40 does not outscore the URL: the limit of the gate, as a 10-digit order
+        # number scores the same.
+        assert anonymizer.contains_pii("Ring https://example.com/call/555-123-4567") is False
         assert anonymizer.contains_pii("The report of 12 May 2023 is at https://example.com/report.") is False
         assert anonymizer.contains_pii("Alice went to the market.") is True

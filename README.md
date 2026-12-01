@@ -21,8 +21,9 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
     type, e.g. `Call John at 555-123-4567` becomes `Call <PERSON> at <PHONE_NUMBER>`.
   - **Contains sensitive text?** (`text_anonymizer:contains_pii`) answers only `true` or `false`, for flows that
     need to know whether a text is safe to pass on. Dates and URLs do not count for it, as they turn up in ordinary
-    sentences; the other two tasks still list and replace them. An entity inside a URL, such as an email address in a
-    link, does count when Presidio scores it above the URL.
+    sentences; the other two tasks still list and replace them. A match inside a URL counts when Presidio scores it
+    above the URL, so an e-mail address, an IBAN or a card number inside a link is found, while a phone number
+    inside a link (0.40 against the link's 0.60) is not.
 - **"Redact text" action in Files.** Text files have a "Redact text" entry in their action menu. It saves a redacted
   copy next to the original, e.g. `notes (redacted).txt` (then `notes (redacted 2).txt`, and so on), and leaves the
   original file unchanged. A notification tells the user when the copy is ready or why it failed. Files are read and
