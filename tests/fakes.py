@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Stand-ins shared by the test modules, so no spaCy model is loaded."""
+"""Stand-ins shared by the test modules: an analyzer that loads no spaCy model, and a Nextcloud app."""
 
 import re
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from presidio_analyzer import RecognizerResult
@@ -34,3 +35,13 @@ def set_engines(monkeypatch: pytest.MonkeyPatch, *rules: tuple[str, str, float])
     fake = FakeAnalyzer(*rules)
     monkeypatch.setattr(anonymizer, "_get_engines", lambda: (fake, AnonymizerEngine()))
     return fake
+
+
+def make_async_nc() -> MagicMock:
+    """Return a mocked ``AsyncNextcloudApp`` whose task processing and log record their calls."""
+    nc = MagicMock()
+    nc.providers.task_processing.set_progress = AsyncMock()
+    nc.providers.task_processing.report_result = AsyncMock()
+    nc.providers.task_processing.next_task = AsyncMock()
+    nc.log = AsyncMock()
+    return nc

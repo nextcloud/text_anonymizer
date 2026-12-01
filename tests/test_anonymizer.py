@@ -144,9 +144,11 @@ def test_contains_pii_stops_at_the_first_chunk_with_pii(monkeypatch):
     monkeypatch.setattr(anonymizer, "CHUNK_SIZE", 50)
     lines = [f"Line {i} of an ordinary text.\n" for i in range(4)]
     cases = [
-        # The line holding the name and the progress reported until the answer is known.
-        (0, [25.0]),
-        (2, [25.0, 50.0, 75.0]),
+        # The line holding the name and the progress reported until the answer is known. The chunks left out count
+        # as analyzed, so the progress ends at 100 whether the name is found early or not at all.
+        (0, [25.0, 100.0]),
+        (2, [25.0, 50.0, 75.0, 100.0]),
+        (3, [25.0, 50.0, 75.0, 100.0]),
         (None, [25.0, 50.0, 75.0, 100.0]),
     ]
     for line_number, progress in cases:

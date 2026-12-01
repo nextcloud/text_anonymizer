@@ -121,12 +121,16 @@ def contains_pii(text: str, language: str = "en", on_progress: ProgressCallback 
     the answer agrees with what the other tasks report, with one difference: a URL match holding an identifying
     entity with a higher score is left out of the resolution first, as the Presidio resolution would otherwise let
     the URL hide that entity, e.g. an email address in the link's query, which the other tasks report and replace
-    only as part of the URL. The chunks after the first one holding a counted entity are not analyzed.
+    only as part of the URL. The chunks after the first one holding a counted entity are not analyzed, and the
+    progress is reported as complete.
     """
     analyzer, anonymizer = _get_engines()
     for start, end, chunk_results in _analyze_chunks(analyzer, text, language, on_progress):
         items = _resolve_overlaps(anonymizer, text[start:end], _drop_outscored_urls(chunk_results))
         if any(item.entity_type not in NON_IDENTIFYING_TYPES for item in items):
+            # The chunks after this one are left out; the last chunk has reported 100 already.
+            if on_progress and end < len(text):
+                on_progress(100)
             return True
     return False
 

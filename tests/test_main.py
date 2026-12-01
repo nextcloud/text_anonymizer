@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import main
 import pytest
+from fakes import make_async_nc
 from nc_py_api import NextcloudException
 from nc_py_api.files import ActionFileInfo
 
@@ -186,15 +187,6 @@ def test_wait_for_trigger(events):
         assert await main.wait_for_trigger(10)
 
     asyncio.run(run())
-
-
-def make_async_nc():
-    nc = MagicMock()
-    nc.providers.task_processing.set_progress = AsyncMock()
-    nc.providers.task_processing.report_result = AsyncMock()
-    nc.providers.task_processing.next_task = AsyncMock()
-    nc.log = AsyncMock()
-    return nc
 
 
 def test_process_task_reports_output_and_progress(monkeypatch):

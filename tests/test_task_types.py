@@ -4,10 +4,9 @@
 """Tests for the TaskProcessing task types and their output formats."""
 
 import asyncio
-from types import SimpleNamespace
 
 import pytest
-from fakes import set_engines
+from fakes import make_async_nc, set_engines
 from nc_py_api.ex_app.providers.task_processing import ShapeType
 
 import anonymizer
@@ -46,33 +45,28 @@ def test_contains_pii_handler_reports_true_or_false(monkeypatch, text, rules, ex
     assert main.TASK_HANDLERS["text_anonymizer:contains_pii"]({"input": text}) == {"contains_pii": expected}
 
 
-class FakeTaskProcessing:
-    def __init__(self) -> None:
-        self.results: list[dict] = []
-
-    async def set_progress(self, task_id: int, progress: float) -> None:
-        pass
-
-    async def report_result(self, task_id: int, output=None, error_message=None) -> None:
-        self.results.append({"task_id": task_id, "output": output, "error_message": error_message})
-
-
-class FakeNc:
-    def __init__(self) -> None:
-        self.providers = SimpleNamespace(task_processing=FakeTaskProcessing())
-
-    async def log(self, level: int, message: str) -> None:
-        pass
-
-
 def test_process_task_reports_handler_output_unwrapped(monkeypatch) -> None:
     set_engines(monkeypatch)
-    nc = FakeNc()
+    nc = make_async_nc()
     task = {"id": 42, "type": "text_anonymizer:contains_pii", "input": {"input": "Nothing to see."}}
     asyncio.run(main.process_task(nc, task))
-    assert nc.providers.task_processing.results == [
-        {"task_id": 42, "output": {"contains_pii": "false"}, "error_message": None}
-    ]
+    nc.providers.task_processing.report_result.assert_awaited_once_with(42, {"contains_pii": "false"})
+
+
+def test_process_task_reports_a_failing_handler(monkeypatch) -> None:
+    analyzer = set_engines(monkeypatch)
+
+    def fail(text, language):
+        raise RuntimeError("model failed")
+
+    monkeypatch.setattr(analyzer, "analyze", fail)
+    nc = make_async_nc()
+    task = {"id": 42, "type": "text_anonymizer:contains_pii", "input": {"input": "Nothing to see."}}
+    asyncio.run(main.process_task(nc, task))
+    nc.log.assert_awaited_once()
+    nc.providers.task_processing.report_result.assert_awaited_once_with(
+        42, error_message="model failed", user_facing_error_message="The text could not be processed."
+    )
 
 
 def test_task_types_are_registered() -> None:
