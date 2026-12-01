@@ -82,6 +82,23 @@ def _resolve_overlaps(
     return anonymizer.anonymize(text=text, analyzer_results=results, operators=_KEEP_OPERATORS).items
 
 
+def _drop_outscored_urls(results: list[RecognizerResult]) -> list[RecognizerResult]:
+    """Leave out the URL matches that hold an entity of an identifying type with a higher score than the URL's.
+
+    The Presidio resolution drops a match contained in another whatever the scores, so such a URL would hide the
+    entity. A URL holding only weaker matches, e.g. an order number in its path, stays and keeps hiding them.
+    """
+    return [
+        result
+        for result in results
+        if result.entity_type != "URL"
+        or not any(
+            inner.entity_type not in NON_IDENTIFYING_TYPES and inner.contained_in(result) and inner.score > result.score
+            for inner in results
+        )
+    ]
+
+
 def detect_pii(text: str, language: str = "en", on_progress: ProgressCallback | None = None) -> str:
     """List each distinct PII entity in ``text`` as a ``TYPE: value`` line, in order of first appearance.
 
@@ -98,12 +115,14 @@ def contains_pii(text: str, language: str = "en", on_progress: ProgressCallback 
     """Return whether ``text`` holds an entity that can identify a person.
 
     Overlapping entities are resolved as in :func:`detect_pii` before ``NON_IDENTIFYING_TYPES`` are left out, so
-    the answer agrees with what the other tasks report. The chunks after the first one holding such an entity are
-    not analyzed.
+    the answer agrees with what the other tasks report, with one difference: a URL match holding an identifying
+    entity with a higher score is left out of the resolution first, as the Presidio resolution would otherwise let
+    the URL hide that entity, e.g. an email address in the link's query, which the other tasks report and replace
+    only as part of the URL. The chunks after the first one holding a counted entity are not analyzed.
     """
     analyzer, anonymizer = _get_engines()
     for start, end, chunk_results in _analyze_chunks(analyzer, text, language, on_progress):
-        items = _resolve_overlaps(anonymizer, text[start:end], chunk_results)
+        items = _resolve_overlaps(anonymizer, text[start:end], _drop_outscored_urls(chunk_results))
         if any(item.entity_type not in NON_IDENTIFYING_TYPES for item in items):
             return True
     return False

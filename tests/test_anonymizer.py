@@ -130,3 +130,8 @@ class TestWithSpacyModel:
         assert "<EMAIL_ADDRESS>" in redacted
         assert "John Smith" not in redacted
         assert "john.smith@example.com" not in redacted
+
+    def test_contains_pii(self):
+        # The URL does not hide the email address Presidio is more confident of, but keeps hiding a weak match.
+        assert anonymizer.contains_pii("Profile: https://crm.example.com/contact?email=jane.doe@corp.com") is True
+        assert anonymizer.contains_pii("See https://example.com/orders/123456789 now.") is False

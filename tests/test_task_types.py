@@ -114,6 +114,29 @@ def test_contains_pii_resolves_overlaps_like_the_other_tasks(set_engines) -> Non
         }, whole
 
 
+def test_contains_pii_counts_an_identifier_a_url_hides(set_engines) -> None:
+    # Presidio drops a match contained in another whatever the scores, so a URL would hide the entity it holds.
+    cases = [
+        # The entity scores higher than the URL, so the URL is left out of the resolution and the entity counts.
+        ("https://example.com/call/555-123-4567", "PHONE_NUMBER", "555-123-4567", 0.75, True),
+        ("https://example.com/users/jane.doe", "PERSON", "jane.doe", 0.85, True),
+        # The entity scores lower than the URL, as a weak match on an order number does: the URL keeps hiding it.
+        ("https://example.com/orders/123456789", "US_BANK_NUMBER", "123456789", 0.05, False),
+        # A type that does not identify never takes the URL out of the resolution.
+        ("https://example.com/posts/2023/05/12", "DATE_TIME", "2023/05/12", 0.85, False),
+        # An entity on the same span as the URL: the higher score wins, as for the other tasks.
+        ("https://example.com/Alice", "PERSON", "https://example.com/Alice", 0.5, False),
+        ("https://example.com/Alice", "PERSON", "https://example.com/Alice", 0.9, True),
+    ]
+    for url, entity_type, value, score, expected in cases:
+        whole = f"See {url} for details."
+        set_engines([entity("URL", url, whole, 0.6), entity(entity_type, value, whole, score)])
+        assert anonymizer.contains_pii(whole) is expected, (url, entity_type)
+        assert main.TASK_HANDLERS["text_anonymizer:contains_pii"]({"input": whole}) == {
+            "contains_pii": "true" if expected else "false"
+        }, (url, entity_type)
+
+
 def test_contains_pii_stops_at_the_first_chunk_with_pii(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(anonymizer, "CHUNK_SIZE", 50)
     lines = [f"Line {i} of an ordinary text.\n" for i in range(4)]
