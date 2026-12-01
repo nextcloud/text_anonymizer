@@ -55,7 +55,7 @@ APP.mount("/img", StaticFiles(directory=Path(__file__).parent.parent / "img"), n
 DETECT_PII_TASK_TYPE = TaskType(
     id="text_anonymizer:detect_pii",
     name="Detect sensitive text",
-    description="Check whether a text contains personally identifiable information (PII).",
+    description="List the personally identifiable information (PII) found in a text.",
     input_shape=[ShapeDescriptor(name="input", description="Text to check", shape_type=ShapeType.TEXT)],
     output_shape=[
         ShapeDescriptor(
@@ -89,7 +89,8 @@ CONTAINS_PII_TASK_TYPE = TaskType(
     id="text_anonymizer:contains_pii",
     name="Contains sensitive text?",
     description=(
-        "Check whether a text contains personally identifiable information (PII), returning only a true/false result."
+        "Check whether a text contains personally identifiable information (PII), returning only a true/false result. "
+        "Dates and URLs do not count."
     ),
     input_shape=[ShapeDescriptor(name="input", description="Text to check", shape_type=ShapeType.TEXT)],
     output_shape=[

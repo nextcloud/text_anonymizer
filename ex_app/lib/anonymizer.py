@@ -78,7 +78,10 @@ def _analyze(
 def _resolve_overlaps(
     anonymizer: AnonymizerEngine, text: str, results: list[RecognizerResult]
 ) -> list[OperatorResult]:
-    """Return the entities left after resolving the overlaps in ``results`` as :func:`redact_text` does."""
+    """Return the entities left after the overlaps in ``results`` are resolved as ``redact_text`` resolves them.
+
+    The same Presidio resolution, with keep operators.
+    """
     return anonymizer.anonymize(text=text, analyzer_results=results, operators=_KEEP_OPERATORS).items
 
 
