@@ -10,6 +10,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- "Contains sensitive text?" (`text_anonymizer:contains_pii`) TaskProcessing task type, which returns "true" or
+  "false" depending on whether the input text contains PII. Dates and URLs do not count.
+
 ## [0.1.0] - 2026-11-10
 
 ### Added
@@ -26,4 +33,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- Links -->
 
+[Unreleased]: https://github.com/nextcloud/text_anonymizer/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/nextcloud/text_anonymizer/releases/tag/v0.1.0
