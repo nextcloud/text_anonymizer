@@ -32,6 +32,9 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
   written as the user who started the action, so Nextcloud's usual file permissions apply. A redacted copy is never
   redacted again: when the original has changed since, a new copy is written next to the older one, which stays
   until it is deleted.
+- **Files larger than 10 MiB are skipped**, as redacting a file of that size takes minutes. The "Redact text"
+  action says so in its notification. The limit is the environment variable `TEXT_ANONYMIZER_MAX_FILE_BYTES` of
+  the app, in bytes; its default is `10485760`.
 - **Detects Presidio's built-in entity types**, such as names, email addresses, phone numbers, locations, dates,
   credit card numbers, IBANs, IP addresses, URLs and several country-specific ID numbers. See Presidio's
   [list of supported entities](https://presidio.dataprivacystack.org/supported_entities/).
