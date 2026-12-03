@@ -343,7 +343,8 @@ def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
 
 
 def _log_batch_progress(index: int, total: int, name: str) -> None:
-    LOGGER.info("Redacting %s (%d of %d)", name, index, total)
+    # One line per file would be one request per file: DEBUG, so that it is sent only while Nextcloud logs debug.
+    LOGGER.debug("Redacting %s (%d of %d)", name, index, total)
 
 
 def redact_folder_action(nc: NextcloudApp, dir_info: ActionFileInfo) -> None:
