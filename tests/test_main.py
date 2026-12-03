@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 import asyncio
+import json
+import logging
+import threading
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import main
@@ -22,6 +27,41 @@ def make_nc(existing_paths=()):
 
     nc.files.by_path.side_effect = by_path
     return nc
+
+
+class FolderNc:
+    """A stand-in for ``NextcloudApp`` whose folder is a dict.
+
+    ``by_path`` finds what ``upload`` wrote, and ``upload`` overwrites, as a WebDAV PUT does. ``before_upload`` runs
+    before the content is stored.
+    """
+
+    def __init__(self, files: dict[str, bytes]):
+        self.store = dict(files)
+        self.nodes = {
+            file_id: SimpleNamespace(is_dir=False, name=path.rsplit("/", 1)[-1], user_path=path, content=content)
+            for file_id, (path, content) in enumerate(files.items(), start=1)
+        }
+        self.uploads = []
+        self.sent = []
+        self.logs = []
+        self.before_upload = None
+        self.files = SimpleNamespace(
+            by_path=self.by_path, by_id=self.nodes.get, download=lambda node: node.content, upload=self.upload
+        )
+        self.notifications = SimpleNamespace(create=lambda subject, message="": self.sent.append((subject, message)))
+        self.log = lambda level, content: self.logs.append(content)
+
+    def by_path(self, path):
+        if path not in self.store:
+            raise NextcloudException(404, "Not Found")
+        return path
+
+    def upload(self, path, content):
+        self.uploads.append(path)
+        if self.before_upload is not None:
+            self.before_upload(path)
+        self.store[path] = content
 
 
 def make_file_info(file_id=42, name="notes.txt"):
@@ -85,6 +125,161 @@ def test_redacted_copy_path(user_path, existing, expected):
     assert main.redacted_copy_path(make_nc(existing), user_path) == expected
 
 
+@pytest.mark.parametrize(
+    ("user_path", "existing", "expected"),
+    [
+        ("/notes.txt", (), ("/notes (pseudonymized).txt", "/notes (pseudonymized).txt.mapping.json")),
+        ("/dir/notes.md", (), ("/dir/notes (pseudonymized).md", "/dir/notes (pseudonymized).md.mapping.json")),
+        ("/README", (), ("/README (pseudonymized)", "/README (pseudonymized).mapping.json")),
+        (
+            "/notes.txt",
+            ("/notes (pseudonymized).txt",),
+            ("/notes (pseudonymized 2).txt", "/notes (pseudonymized 2).txt.mapping.json"),
+        ),
+        # A mapping without its copy moves the pair to the next number, so the two always belong together.
+        (
+            "/notes.txt",
+            ("/notes (pseudonymized).txt.mapping.json",),
+            ("/notes (pseudonymized 2).txt", "/notes (pseudonymized 2).txt.mapping.json"),
+        ),
+        (
+            "/notes.txt",
+            ("/notes (pseudonymized).txt", "/notes (pseudonymized).txt.mapping.json", "/notes (pseudonymized 2).txt"),
+            ("/notes (pseudonymized 3).txt", "/notes (pseudonymized 3).txt.mapping.json"),
+        ),
+        ("/notes (pseudonymized 3).txt", (), ("/notes (pseudonymized).txt", "/notes (pseudonymized).txt.mapping.json")),
+        (
+            "/notes (pseudonymized).txt",
+            ("/notes (pseudonymized).txt", "/notes (pseudonymized).txt.mapping.json"),
+            ("/notes (pseudonymized 2).txt", "/notes (pseudonymized 2).txt.mapping.json"),
+        ),
+        # The copy of a redacted copy keeps the redaction in its name.
+        (
+            "/notes (redacted).txt",
+            ("/notes (redacted).txt",),
+            ("/notes (redacted) (pseudonymized).txt", "/notes (redacted) (pseudonymized).txt.mapping.json"),
+        ),
+        # Files with one stem get a pair each: the extension tells their copies apart.
+        (
+            "/notes.md",
+            ("/notes (pseudonymized).txt", "/notes (pseudonymized).txt.mapping.json"),
+            ("/notes (pseudonymized).md", "/notes (pseudonymized).md.mapping.json"),
+        ),
+    ],
+)
+def test_pseudonymized_copy_paths(user_path, existing, expected):
+    assert main.pseudonymized_copy_paths(make_nc(existing), user_path) == expected
+
+
+def make_pseudonymize_nc(monkeypatch, content=b"Hi John", mapping=None):
+    """Return a mocked ``NextcloudApp`` whose file ``/dir/notes.txt`` holds ``content`` and a pseudonymizer."""
+    if mapping is None:
+        mapping = {"<PERSON_1>": "John"}
+    monkeypatch.setattr(main, "pseudonymize_text", lambda text: (text.replace("John", "<PERSON_1>"), mapping))
+    nc = make_nc()
+    node = nc.files.by_id.return_value
+    node.is_dir = False
+    node.name = "notes.txt"
+    node.user_path = "/dir/notes.txt"
+    nc.files.download.return_value = content
+    return nc
+
+
+def test_pseudonymize_file_uploads_copy_and_mapping(monkeypatch):
+    nc = make_pseudonymize_nc(monkeypatch)
+
+    main.pseudonymize_file(nc, make_file_info())
+
+    nc.files.by_id.assert_called_once_with(42)
+    assert [call.args for call in nc.files.upload.call_args_list] == [
+        ("/dir/notes (pseudonymized).txt", "Hi <PERSON_1>"),
+        (
+            "/dir/notes (pseudonymized).txt.mapping.json",
+            json.dumps({"<PERSON_1>": "John"}, ensure_ascii=False, indent=2),
+        ),
+    ]
+    nc.files.delete.assert_not_called()
+    nc.notifications.create.assert_called_once_with(
+        "Pseudonymized copy of notes.txt saved as notes (pseudonymized).txt",
+        "The original values are in notes (pseudonymized).txt.mapping.json. Do not share it with the copy.",
+    )
+
+
+def test_pseudonymize_file_writes_the_mapping_as_utf8_json(monkeypatch):
+    nc = make_pseudonymize_nc(monkeypatch, "Bonjour José".encode(), {"<PERSON_1>": "José"})
+
+    main.pseudonymize_file(nc, make_file_info())
+
+    assert nc.files.upload.call_args_list[1].args[1] == '{\n  "<PERSON_1>": "José"\n}'
+
+
+def test_pseudonymize_file_removes_the_copy_when_the_mapping_fails(monkeypatch):
+    nc = make_pseudonymize_nc(monkeypatch)
+    nc.files.upload.side_effect = [None, NextcloudException(500, "Server Error")]
+
+    main.pseudonymize_file(nc, make_file_info())
+
+    nc.files.delete.assert_called_once_with("/dir/notes (pseudonymized).txt")
+    nc.log.assert_called_once()
+    nc.notifications.create.assert_called_once_with("Could not pseudonymize notes.txt", "An unexpected error occurred.")
+
+
+def test_pseudonymize_file_when_the_copy_cannot_be_removed(monkeypatch, caplog):
+    nc = make_pseudonymize_nc(monkeypatch)
+    nc.files.upload.side_effect = [None, NextcloudException(500, "Server Error")]
+    nc.files.delete.side_effect = NextcloudException(403, "Forbidden")
+
+    with caplog.at_level(logging.WARNING):
+        main.pseudonymize_file(nc, make_file_info())
+
+    nc.files.delete.assert_called_once_with("/dir/notes (pseudonymized).txt")
+    assert "Could not remove" in caplog.text and "Server Error" in caplog.text and "Forbidden" in caplog.text
+    nc.log.assert_called_once()
+    assert "Server Error" in nc.log.call_args.args[1] and "could not be removed" in nc.log.call_args.args[1]
+    nc.notifications.create.assert_called_once_with(
+        "Could not pseudonymize notes.txt",
+        "The mapping could not be written and the copy notes (pseudonymized).txt could not be removed. "
+        "Delete it, as it is of no use without the mapping.",
+    )
+
+
+def test_pseudonymize_file_writes_no_mapping_when_the_copy_fails(monkeypatch):
+    nc = make_pseudonymize_nc(monkeypatch)
+    nc.files.upload.side_effect = NextcloudException(403, "Forbidden")
+
+    main.pseudonymize_file(nc, make_file_info())
+
+    assert nc.files.upload.call_count == 1
+    nc.files.delete.assert_not_called()
+    nc.notifications.create.assert_called_once_with("Could not pseudonymize notes.txt", "An unexpected error occurred.")
+
+
+@pytest.mark.parametrize("is_dir", [None, True])
+def test_pseudonymize_file_missing_file(is_dir):
+    nc = make_nc()
+    if is_dir is None:
+        nc.files.by_id.return_value = None
+    else:
+        nc.files.by_id.return_value.is_dir = True
+
+    main.pseudonymize_file(nc, make_file_info())
+
+    nc.files.upload.assert_not_called()
+    nc.notifications.create.assert_called_once_with("Could not pseudonymize notes.txt", "The file could not be found.")
+
+
+def test_pseudonymize_file_non_utf8(monkeypatch):
+    nc = make_pseudonymize_nc(monkeypatch, b"\xff\xfe\x00")
+
+    main.pseudonymize_file(nc, make_file_info())
+
+    nc.files.upload.assert_not_called()
+    nc.log.assert_not_called()
+    nc.notifications.create.assert_called_once_with(
+        "Could not pseudonymize notes.txt", "The file is not a UTF-8 encoded text file."
+    )
+
+
 def test_redact_file_uploads_redacted_copy(monkeypatch):
     monkeypatch.setattr(main, "redact_text", lambda text: text.replace("John", "<PERSON>"))
     nc = make_nc()
@@ -98,7 +293,7 @@ def test_redact_file_uploads_redacted_copy(monkeypatch):
 
     nc.files.by_id.assert_called_once_with(42)
     nc.files.upload.assert_called_once_with("/dir/notes (redacted).txt", "Hi <PERSON>")
-    nc.notifications.create.assert_called_once_with("Redacted copy of notes.txt saved as notes (redacted).txt")
+    nc.notifications.create.assert_called_once_with("Redacted copy of notes.txt saved as notes (redacted).txt", "")
 
 
 @pytest.mark.parametrize("is_dir", [None, True])
@@ -125,6 +320,7 @@ def test_redact_file_non_utf8():
     main.redact_file(nc, make_file_info(name="image.txt"))
 
     nc.files.upload.assert_not_called()
+    nc.log.assert_not_called()
     nc.notifications.create.assert_called_once_with(
         "Could not redact image.txt", "The file is not a UTF-8 encoded text file."
     )
@@ -140,6 +336,170 @@ def test_redact_file_unexpected_error():
     nc.notifications.create.assert_called_once_with("Could not redact notes.txt", "An unexpected error occurred.")
 
 
+def in_both_together(step):
+    """Wrap the analysis ``step`` so that two runs are inside it together: each waits for the other, for up to 5 s."""
+    barrier = threading.Barrier(2, timeout=5)
+    return lambda text: (barrier.wait(), step(text))[1]
+
+
+def hold_first_upload(nc: FolderNc) -> tuple[threading.Event, threading.Event]:
+    """Make the first upload of ``nc`` wait until the second event is set; the first is set once it is waiting."""
+    writing, release = threading.Event(), threading.Event()
+
+    def before_upload(_path):
+        if not writing.is_set():
+            writing.set()
+            assert release.wait(5)
+
+    nc.before_upload = before_upload
+    return writing, release
+
+
+def run_while_one_writes(handler, nc: FolderNc, *file_infos: ActionFileInfo) -> list[str]:
+    """Run ``handler`` on each of ``file_infos`` in a thread of its own, as requests that arrive together.
+
+    The first upload waits half a second; the paths uploaded by then are returned.
+    """
+    writing, release = hold_first_upload(nc)
+    threads = [threading.Thread(target=handler, args=(nc, file_info)) for file_info in file_infos]
+    for thread in threads:
+        thread.start()
+    assert writing.wait(5)
+    # Half a second for the other run to write in, were it not held back.
+    time.sleep(0.5)
+    uploaded_by_then = list(nc.uploads)
+    release.set()
+    for thread in threads:
+        thread.join(10)
+        assert not thread.is_alive()
+    return uploaded_by_then
+
+
+def test_pseudonymize_file_runs_on_one_stem_write_a_mapping_each(monkeypatch):
+    def pseudonymize(text):
+        original = "John" if "John" in text else "Jane"
+        return text.replace(original, "<PERSON_1>"), {"<PERSON_1>": original}
+
+    monkeypatch.setattr(main, "pseudonymize_text", in_both_together(pseudonymize))
+    nc = FolderNc({"/notes.txt": b"Hi John", "/notes.md": b"Hi Jane"})
+
+    uploaded_while_one_wrote = run_while_one_writes(
+        main.pseudonymize_file, nc, make_file_info(1, "notes.txt"), make_file_info(2, "notes.md")
+    )
+
+    mappings = {path: json.loads(content) for path, content in nc.store.items() if path.endswith(".mapping.json")}
+    assert sorted(mappings) == [
+        "/notes (pseudonymized).md.mapping.json",
+        "/notes (pseudonymized).txt.mapping.json",
+    ]
+    assert sorted(map(json.dumps, mappings.values())) == ['{"<PERSON_1>": "Jane"}', '{"<PERSON_1>": "John"}']
+    for subject, message in nc.sent:
+        source, copy_name = subject.removeprefix("Pseudonymized copy of ").split(" saved as ")
+        mapping_name = message.removeprefix("The original values are in ")
+        mapping_name = mapping_name.removesuffix(". Do not share it with the copy.")
+        assert mapping_name == copy_name + ".mapping.json"
+        assert mappings["/" + mapping_name] == {"<PERSON_1>": "John" if source.endswith(".txt") else "Jane"}
+    assert len(uploaded_while_one_wrote) == 1
+
+
+def test_pseudonymize_file_runs_twice_on_one_file_write_a_pair_each(monkeypatch):
+    def pseudonymize(text):
+        return text.replace("John", "<PERSON_1>"), {}
+
+    monkeypatch.setattr(main, "pseudonymize_text", in_both_together(pseudonymize))
+    nc = FolderNc({"/notes.txt": b"Hi John"})
+
+    uploaded_while_one_wrote = run_while_one_writes(
+        main.pseudonymize_file, nc, make_file_info(1, "notes.txt"), make_file_info(1, "notes.txt")
+    )
+
+    assert sorted(nc.store) == [
+        "/notes (pseudonymized 2).txt",
+        "/notes (pseudonymized 2).txt.mapping.json",
+        "/notes (pseudonymized).txt",
+        "/notes (pseudonymized).txt.mapping.json",
+        "/notes.txt",
+    ]
+    assert len(uploaded_while_one_wrote) == 1
+
+
+def test_redact_file_runs_twice_on_one_file_write_a_copy_each(monkeypatch):
+    monkeypatch.setattr(main, "redact_text", in_both_together(lambda text: text.replace("John", "<PERSON>")))
+    nc = FolderNc({"/notes.txt": b"Hi John"})
+
+    uploaded_while_one_wrote = run_while_one_writes(
+        main.redact_file, nc, make_file_info(1, "notes.txt"), make_file_info(1, "notes.txt")
+    )
+
+    assert sorted(nc.store) == ["/notes (redacted 2).txt", "/notes (redacted).txt", "/notes.txt"]
+    assert len(uploaded_while_one_wrote) == 1
+
+
+@pytest.mark.parametrize("handler", [main.redact_file, main.pseudonymize_file])
+@pytest.mark.parametrize("outcome", ["saved", "missing", "not utf-8", "unexpected error"])
+def test_process_files_goes_on_when_a_notification_fails(monkeypatch, caplog, handler, outcome):
+    nc = make_nc()
+    nc.notifications.create.side_effect = NextcloudException(412, "Missing capability")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    monkeypatch.setattr(main, "redact_text", lambda text: text)
+    monkeypatch.setattr(main, "pseudonymize_text", lambda text: (text, {}))
+    node = nc.files.by_id.return_value
+    node.is_dir = outcome == "missing"
+    node.name = "notes.txt"
+    node.user_path = "/notes.txt"
+    nc.files.download.return_value = b"\xff\xfe\x00" if outcome == "not utf-8" else b"Hi John"
+    if outcome == "unexpected error":
+        nc.files.by_id.side_effect = RuntimeError("boom")
+
+    with caplog.at_level(logging.WARNING):
+        main.process_files("admin", [make_file_info(1), make_file_info(2)], handler)
+
+    assert nc.files.by_id.call_count == 2
+    assert nc.notifications.create.call_count == 2
+    assert "Could not notify" in caplog.text
+
+
+def make_action_nc(monkeypatch, raising_in: str) -> MagicMock:
+    """Return a mocked ``NextcloudApp`` for a readable ``/notes.txt`` whose step ``raising_in`` raises a decode error.
+
+    ``raising_in`` is ``"analysis"``, ``"upload of the copy"`` or ``"upload of the mapping"``.
+    """
+    nc = make_nc()
+    node = nc.files.by_id.return_value
+    node.is_dir = False
+    node.name = "notes.txt"
+    node.user_path = "/notes.txt"
+    nc.files.download.return_value = b"Hi John"
+    decode_error = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    if raising_in == "analysis":
+        monkeypatch.setattr(main, "redact_text", MagicMock(side_effect=decode_error))
+        monkeypatch.setattr(main, "pseudonymize_text", MagicMock(side_effect=decode_error))
+    else:
+        monkeypatch.setattr(main, "redact_text", lambda text: text)
+        monkeypatch.setattr(main, "pseudonymize_text", lambda text: (text, {"<PERSON_1>": "John"}))
+        nc.files.upload.side_effect = decode_error if raising_in == "upload of the copy" else [None, decode_error]
+    return nc
+
+
+@pytest.mark.parametrize(
+    ("handler", "raising_in", "subject"),
+    [
+        (main.redact_file, "analysis", "Could not redact notes.txt"),
+        (main.redact_file, "upload of the copy", "Could not redact notes.txt"),
+        (main.pseudonymize_file, "analysis", "Could not pseudonymize notes.txt"),
+        (main.pseudonymize_file, "upload of the copy", "Could not pseudonymize notes.txt"),
+        (main.pseudonymize_file, "upload of the mapping", "Could not pseudonymize notes.txt"),
+    ],
+)
+def test_files_action_reports_a_decode_error_after_the_decoding_as_a_failure(monkeypatch, handler, raising_in, subject):
+    nc = make_action_nc(monkeypatch, raising_in)
+
+    handler(nc, make_file_info())
+
+    nc.log.assert_called_once()
+    nc.notifications.create.assert_called_once_with(subject, "An unexpected error occurred.")
+
+
 def test_enabled_handler_registers_features(events):
     nc = MagicMock()
 
@@ -151,8 +511,13 @@ def test_enabled_handler_registers_features(events):
         "text_anonymizer:redact_pii",
         "text_anonymizer:contains_pii",
     ]
-    nc.ui.files_dropdown_menu.register_ex.assert_called_once()
-    assert nc.ui.files_dropdown_menu.register_ex.call_args.args[0] == main.REDACT_FILE_ACTION_NAME
+    actions = nc.ui.files_dropdown_menu.register_ex.call_args_list
+    assert [
+        (call.args[0], call.args[1], call.args[2], call.kwargs["mime"], call.kwargs["order"]) for call in actions
+    ] == [
+        ("redact_pii_file", "Redact text", "/redact_file", "text/", 31),
+        ("pseudonymize_pii_file", "Pseudonymize text", "/pseudonymize_file", "text/", 32),
+    ]
     assert main.APP_ENABLED.is_set()
 
 
@@ -168,7 +533,10 @@ def test_enabled_handler_unregisters_features(events):
         "text_anonymizer:redact_pii",
         "text_anonymizer:contains_pii",
     ]
-    nc.ui.files_dropdown_menu.unregister.assert_called_once_with(main.REDACT_FILE_ACTION_NAME)
+    assert [call.args[0] for call in nc.ui.files_dropdown_menu.unregister.call_args_list] == [
+        "redact_pii_file",
+        "pseudonymize_pii_file",
+    ]
     assert not main.APP_ENABLED.is_set()
 
 
