@@ -96,6 +96,16 @@ def test_the_app_logs_at_each_level_nextcloud_logs_at():
     assert [level for _thread, level, _message in posted] == [LogLvl.ERROR]
 
 
+def test_at_the_fatal_loglevel_only_fatal_lines_are_sent():
+    """AppAPI publishes the loglevel of Nextcloud, 0 to 4; at 4 Nextcloud keeps fatal lines only."""
+    posted = []
+    with logging_to(posted, loglevel=4):
+        main.LOGGER.warning("Skipped docs/huge.txt: larger than 10.0 MB")
+        main.LOGGER.error("Failed to redact docs/a.txt")
+        main.LOGGER.critical("The app cannot go on")
+    assert [(level, message) for _thread, level, message in posted] == [(LogLvl.FATAL, "The app cannot go on")]
+
+
 def test_an_action_logs_at_the_level_nextcloud_publishes_to_its_user(monkeypatch):
     """AppAPI publishes the loglevel in the capabilities it answers a logged-in user, not to a session without one."""
     nc = SimpleNamespace(capabilities={"app_api": {"version": "35.0.0"}}, set_user=lambda _user_id: None)
