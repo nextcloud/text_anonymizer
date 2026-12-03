@@ -65,8 +65,11 @@ class FakeFiles:
         self.contents[user_path] = content
         return node
 
-    def listdir(self, path: FsNode) -> list[FsNode]:
-        return [node for user_path, node in self.nodes.items() if _parent_path(user_path) == path.user_path]
+    def listdir(self, path: FsNode | str) -> list[FsNode]:
+        # As in nc_py_api, a folder is given as a node or as a user path; ``""`` is the root.
+        parent = (path.user_path if isinstance(path, FsNode) else path).strip("/")
+        folder = f"{parent}/" if parent else ""
+        return [node for user_path, node in self.nodes.items() if _parent_path(user_path) == folder]
 
     def by_id(self, file_id) -> FsNode | None:
         for node in self.nodes.values():
@@ -86,7 +89,9 @@ class FakeFiles:
     def upload(self, path: str, content) -> FsNode:
         data = content.encode() if isinstance(content, str) else content
         self.uploads[path] = data
-        return self.add_file(path, data, "text/plain", last_modified=self.UPLOADED_AT)
+        # Each upload is a minute later than the previous one, as on a real storage.
+        uploaded_at = self.UPLOADED_AT + datetime.timedelta(minutes=len(self.uploads) - 1)
+        return self.add_file(path, data, "text/plain", last_modified=uploaded_at)
 
 
 class FakeNotifications:
@@ -154,12 +159,13 @@ class FakeNc:
         self.logs.append((level, message))
 
 
-def build_folder_tree(files: list[tuple[str, bytes, str]]) -> tuple[FakeNc, FsNode]:
+def build_folder_tree(files: list[tuple]) -> tuple[FakeNc, FsNode]:
+    """Nodes from ``(path, content, mimetype[, last_modified])`` under ``docs``, which has the subfolder ``sub``."""
     nc = FakeNc()
     docs = nc.files.add_dir("docs")
     nc.files.add_dir("docs/sub")
-    for user_path, content, mimetype in files:
-        nc.files.add_file(user_path, content, mimetype)
+    for user_path, content, mimetype, *last_modified in files:
+        nc.files.add_file(user_path, content, mimetype, *last_modified)
     return nc, docs
 
 
@@ -251,6 +257,21 @@ def test_single_file_action_skips_oversize_file(monkeypatch):
     assert nc.notifications.created == [
         ("Could not redact big.txt", "The file is larger than 50 bytes and was skipped.")
     ]
+
+
+def _copies_tree():
+    """A file edited after its first redaction, a second redaction newer than the edit, and the stale first copy."""
+    stale_at = FakeFiles.UPLOADED_AT
+    edited_at = stale_at + datetime.timedelta(minutes=1)
+    current_at = stale_at + datetime.timedelta(minutes=2)
+    nc, docs = build_folder_tree(
+        [
+            ("docs/a.txt", b"edited", "text/plain", edited_at),
+            ("docs/a (redacted).txt", b"stale copy", "text/plain", stale_at),
+            ("docs/a (redacted 2).txt", b"current copy", "text/plain", current_at),
+        ]
+    )
+    return nc, docs
 
 
 def test_single_file_action_is_a_no_op_when_the_copy_is_fresh(monkeypatch):
