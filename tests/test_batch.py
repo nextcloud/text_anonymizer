@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Tests of the file module and of the "Redact text" action that uses it."""
+"""Tests for folder-level batch redaction and its guards."""
 
 import dataclasses
 import datetime
@@ -20,7 +20,10 @@ import main
 from batch import (
     DEFAULT_MAX_FILE_BYTES,
     MAX_FILE_BYTES_ENV,
+    collect_text_files,
+    is_text_mime,
     max_file_bytes,
+    redact_folder,
 )
 NO_LIMIT = 10**9
 
@@ -207,6 +210,8 @@ class FakeNc:
         self.appconfig_ex = FakeAppConfig()
         self.logs: list[tuple[int, str]] = []
         self.user_id = ""
+        #: The capabilities Nextcloud answers a logged-in user, as the app's session fetches them on ``set_user``.
+        self.capabilities = {"app_api": {"loglevel": 2}}
 
     def set_user(self, user_id: str) -> None:
         self.user_id = user_id
@@ -239,6 +244,130 @@ def action_info(node: FsNode, file_type: str) -> ActionFileInfo:
         mtime=0,
         userId="admin",
     )
+
+
+def test_folder_action_registered_for_directories_only():
+    nc = FakeNc()
+    assert main.enabled_handler(True, nc) == ""
+    registered = nc.ui.files_dropdown_menu.registered
+    assert main.REDACT_FOLDER_ACTION_NAME in registered
+    folder_action = registered[main.REDACT_FOLDER_ACTION_NAME]
+    assert folder_action["display_name"] == "Redact all text files"
+    assert folder_action["mime"] == main.REDACT_FOLDER_ACTION_MIME
+    # AppAPI enables an action when the node MIME contains the configured string.
+    assert main.REDACT_FOLDER_ACTION_MIME in "httpd/unix-directory"
+    assert main.REDACT_FOLDER_ACTION_MIME not in "text/plain"
+    assert main.REDACT_FOLDER_ACTION_MIME not in "application/pdf"
+    # The single-file action stays on text files only.
+    assert main.TEXT_FILE_ACTION_MIME in "text/plain"
+    assert main.TEXT_FILE_ACTION_MIME not in "httpd/unix-directory"
+    main.enabled_handler(False, nc)
+    assert main.REDACT_FOLDER_ACTION_NAME not in nc.ui.files_dropdown_menu.registered
+    assert main.REDACT_FILE_ACTION_NAME not in nc.ui.files_dropdown_menu.registered
+
+
+def test_folder_batch_redacts_each_text_file_with_copy_naming():
+    nc, docs = build_folder_tree(
+        [
+            ("docs/alpha.txt", b"hello", "text/plain"),
+            ("docs/notes.md", b"world", "text/markdown"),
+            ("docs/sub/deep.txt", b"down", "text/plain"),
+            ("docs/data.json", b"[]", "application/json"),
+        ]
+    )
+    progress: list[tuple[int, int, str]] = []
+    report = redact_folder(
+        nc,
+        docs,
+        redact=fake_redact,
+        on_progress=lambda i, total, name: progress.append((i, total, name)),
+        max_bytes=NO_LIMIT,
+    )
+    assert [result.node.name for result in report.redacted] == [
+        "alpha.txt",
+        "data.json",
+        "notes.md",
+        "deep.txt",
+    ]
+    assert nc.files.uploads["docs/alpha (redacted).txt"] == fake_redact("hello").encode()
+    assert "docs/notes (redacted).md" in nc.files.uploads
+    assert "docs/data (redacted).json" in nc.files.uploads
+    # Copies land next to their original, also inside subfolders.
+    assert "docs/sub/deep (redacted).txt" in nc.files.uploads
+    assert len(nc.files.uploads) == 4
+    # Progress is reported per file as "N of M" with the filename.
+    assert progress == [
+        (1, 4, "alpha.txt"),
+        (2, 4, "data.json"),
+        (3, 4, "notes.md"),
+        (4, 4, "deep.txt"),
+    ]
+
+
+def test_folder_batch_numbers_copies_when_one_exists():
+    nc, docs = build_folder_tree(
+        [
+            ("docs/notes.txt", b"new", "text/plain"),
+            ("docs/notes (redacted).txt", b"old copy", "text/plain"),
+        ]
+    )
+    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert "docs/notes (redacted 2).txt" in nc.files.uploads
+    assert list(nc.files.uploads) == ["docs/notes (redacted 2).txt"]
+    # The old copy is older than its original and is still left alone.
+    assert [result.node.name for result in report.skipped] == ["notes (redacted).txt"]
+
+
+def test_partial_failure_names_failed_file_and_keeps_other_copies():
+    nc, docs = build_folder_tree(
+        [
+            ("docs/01-good.txt", b"one", "text/plain"),
+            ("docs/02-bad.txt", b"\xff\xfe\x00 not utf-8", "text/plain"),
+            ("docs/03-good.txt", b"three", "text/plain"),
+        ]
+    )
+    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert [result.node.name for result in report.redacted] == ["01-good.txt", "03-good.txt"]
+    assert [result.node.name for result in report.failed] == ["02-bad.txt"]
+    assert "UTF-8" in report.failed[0].detail
+    # Files before and after the failure still get their redacted copies.
+    assert "docs/01-good (redacted).txt" in nc.files.uploads
+    assert "docs/03-good (redacted).txt" in nc.files.uploads
+    assert len(nc.files.uploads) == 2
+
+
+def test_files_whose_records_cannot_be_read_are_reported_and_the_run_goes_on():
+    """The records are read where the freshness of each file is decided; their failure must not end the run."""
+    nc, docs = build_folder_tree(
+        [
+            ("docs/01-good.txt", b"one", "text/plain"),
+            ("docs/02-copy.txt", b"two", "text/plain"),
+            ("docs/02-copy (redacted).txt", b"copy", "text/plain"),
+        ]
+    )
+    with_copy = nc.files.nodes["docs/02-copy.txt"]
+    remember(nc, with_copy)
+    nc.appconfig_ex.unreadable.add(batch.RECORD_KEY_PREFIX + str(with_copy.info.fileid))
+    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert [result.node.name for result in report.redacted] == ["01-good.txt"]
+    # The file with a copy cannot be judged; it is neither redacted again nor taken for done.
+    assert [(result.node.name, result.detail) for result in report.failed] == [("02-copy.txt", "[503] Server error")]
+    assert list(nc.files.uploads) == ["docs/01-good (redacted).txt"]
+
+
+def test_size_guard_skips_oversize_file_with_warning():
+    nc, docs = build_folder_tree(
+        [
+            ("docs/small.txt", b"ok", "text/plain"),
+            ("docs/huge.txt", b"x" * 100, "text/plain"),
+        ]
+    )
+    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=50)
+    assert [result.node.name for result in report.skipped] == ["huge.txt"]
+    assert "larger than" in report.skipped[0].detail
+    assert [result.node.name for result in report.redacted] == ["small.txt"]
+    # The oversize file is never downloaded.
+    assert nc.files.downloads == ["docs/small.txt"]
 
 
 @pytest.mark.parametrize(
@@ -283,6 +412,25 @@ def test_setting_description_names_the_default_of_the_code():
     description = re.search(rf"<name>{MAX_FILE_BYTES_ENV}</name>.*?<description>(.*?)</description>", info_xml, re.DOTALL)
     assert description is not None, "the setting is not declared in appinfo/info.xml"
     assert f"Default: {DEFAULT_MAX_FILE_BYTES} ({DEFAULT_MAX_FILE_BYTES // (1024 * 1024)} MiB)" in description.group(1)
+
+
+def test_folder_batch_ignores_binary_files():
+    nc, docs = build_folder_tree(
+        [
+            ("docs/readme.txt", b"text", "text/plain"),
+            ("docs/photo.png", b"\x89PNG", "image/png"),
+            ("docs/report.pdf", b"%PDF", "application/pdf"),
+            ("docs/backup.bin", b"\x00\x01", "application/octet-stream"),
+            ("docs/sub/image.jpeg", b"\xff\xd8", "image/jpeg"),
+        ]
+    )
+    files, oversize = collect_text_files(nc, docs, NO_LIMIT)
+    assert [node.user_path for node in files] == ["docs/readme.txt"]
+    assert oversize == []
+    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert report.processed_count == 1
+    assert nc.files.downloads == ["docs/readme.txt"]
+    assert list(nc.files.uploads) == ["docs/readme (redacted).txt"]
 
 
 @pytest.mark.parametrize(
@@ -362,6 +510,54 @@ def test_redacted_copy_path(user_path, existing, expected):
     assert batch.redacted_copy_path(nc, user_path) == expected
 
 
+@pytest.mark.parametrize(
+    "mimetype",
+    ["text/plain", "text/csv", "text/markdown", "TEXT/PLAIN", "application/json", "application/xml",
+     "application/yaml", "application/toml", "application/rss+xml", "application/geo+json"],
+)
+def test_is_text_mime_accepts_text_like(mimetype):
+    assert is_text_mime(mimetype)
+
+
+@pytest.mark.parametrize(
+    "mimetype",
+    ["", "image/png", "image/jpeg", "application/pdf", "application/octet-stream",
+     "application/vnd.oasis.opendocument.text", "httpd/unix-directory"],
+)
+def test_is_text_mime_rejects_binary(mimetype):
+    assert not is_text_mime(mimetype)
+
+
+def test_folder_action_dispatches_directories_to_batch(monkeypatch):
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs")
+    nc.files.add_file("docs/a.txt", b"hi", "text/plain")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    main.redact_files("admin", [action_info(docs, "dir")])
+    assert "docs/a (redacted).txt" in nc.files.uploads
+    # Only the single summary notification is sent for a folder.
+    assert [subject for subject, _ in nc.notifications.created] == ["Redacted text files in docs"]
+
+
+def test_folder_action_reports_folder_without_text_files(monkeypatch):
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs")
+    nc.files.add_file("docs/photo.png", b"\x89PNG", "image/png")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    main.redact_files("admin", [action_info(docs, "dir")])
+    assert nc.notifications.created == [("No text files in docs", "No redactable text files were found in docs.")]
+
+
+def test_folder_action_missing_folder_notifies(monkeypatch):
+    nc = FakeNc()
+    ghost = FsNode("files/admin/ghost/", fileid=4242, mimetype="httpd/unix-directory")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    main.redact_files("admin", [action_info(ghost, "dir")])
+    assert nc.notifications.created == [
+        ("Could not redact text files in ghost", "The folder could not be found.")
+    ]
+
 def test_single_file_action_still_notifies_per_file(monkeypatch):
     nc = FakeNc()
     node = nc.files.add_file("notes.txt", b"call John at 555-0100", "text/plain")
@@ -402,6 +598,31 @@ def test_the_file_action_too_skips_a_file_that_grew_past_the_limit_since_it_was_
     assert nc.notifications.created == [
         ("Could not redact grows.txt", "The file is larger than 10 bytes and was skipped.")
     ]
+
+
+def test_files_action_accepts_the_folder_file_type(monkeypatch):
+    """AppAPI's current files plugin reports directories as "folder"; it must reach the batch."""
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs")
+    nc.files.add_file("docs/a.txt", b"hi", "text/plain")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    main.redact_files("admin", [action_info(docs, "folder")])
+    assert "docs/a (redacted).txt" in nc.files.uploads
+
+
+def test_edited_original_gets_a_new_copy_and_the_old_one_stays(monkeypatch):
+    """A file edited after its first redaction gets a second copy; the first one is not touched."""
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs")
+    nc.files.add_file("docs/a.txt", b"one", "text/plain")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    main.redact_files("admin", [action_info(docs, "dir")])
+    edited_at = FakeFiles.UPLOADED_AT + datetime.timedelta(minutes=1)
+    nc.files.add_file("docs/a.txt", b"one edited", "text/plain", last_modified=edited_at)
+    main.redact_files("admin", [action_info(docs, "dir")])
+    assert sorted(nc.files.uploads) == ["docs/a (redacted 2).txt", "docs/a (redacted).txt"]
 
 
 def remember(nc: FakeNc, original: FsNode, *copies: FsNode) -> None:
@@ -458,14 +679,15 @@ def test_single_file_action_is_a_no_op_while_a_copy_is_of_the_current_content(mo
 
 
 def _redacted_once() -> tuple[FakeNc, FsNode, FsNode]:
-    """A folder with one file and the redacted copy a first action wrote for it."""
+    """A folder with one file and the redacted copy a first run wrote for it."""
     nc = FakeNc()
     docs = nc.files.add_dir("docs")
     original = nc.files.add_file("docs/a.txt", b"call John at 555-0100", "text/plain")
-    batch.redact_file_copy(nc, original, fake_redact)
+    redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
     assert list(nc.files.uploads) == ["docs/a (redacted).txt"]
     nc.files.downloads.clear()
     return nc, docs, original
+
 
 def test_single_file_action_redacts_again_after_a_restored_version(monkeypatch):
     nc, _docs, _original = _redacted_once()
