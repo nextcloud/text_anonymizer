@@ -112,9 +112,7 @@ def redacted_copy_path(nc: NextcloudApp, user_path: str) -> str:
 
 def _original_path(user_path: str) -> str:
     """The path of the file a redacted copy was made from, e.g. ``notes.txt`` for ``notes (redacted).txt``."""
-    directory, name = posixpath.split(user_path)
-    stem, ext = posixpath.splitext(name)
-    return posixpath.join(directory, f"{REDACTED_SUFFIX_RE.sub('', stem)}{ext}")
+    return _redacted_copy_path(user_path, "")
 
 
 def is_redacted_copy(user_path: str) -> bool:
