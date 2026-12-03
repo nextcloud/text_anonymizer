@@ -1074,6 +1074,91 @@ def test_actions_running_are_released_when_an_action_raises(monkeypatch):
     assert not main._ACTIONS_RUNNING
 
 
+def test_a_request_gives_back_only_the_claims_it_still_holds(monkeypatch):
+    """A request that ended must not give back a file another request claimed since: a third click is told, not run."""
+    nc = FakeNc()
+    a = nc.files.add_file("a.txt", b"one", "text/plain")
+    b = nc.files.add_file("b.txt", b"two", "text/plain")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    entered = {"first": threading.Event(), "second": threading.Event()}
+    release = {"first": threading.Event(), "second": threading.Event()}
+
+    def redact(text):
+        thread = threading.current_thread().name
+        if (thread, text) in (("first", "two"), ("second", "one changed")):
+            entered[thread].set()
+            assert release[thread].wait(timeout=10)
+        return fake_redact(text)
+
+    monkeypatch.setattr(main, "redact_text", redact)
+    on_a = [action_info(a, "file")]
+    first = threading.Thread(target=main.redact_files, args=("admin", [*on_a, action_info(b, "file")]), name="first")
+    second = threading.Thread(target=main.redact_files, args=("admin", on_a), name="second")
+    third = threading.Thread(target=main.redact_files, args=("admin", on_a), name="third")
+    try:
+        first.start()
+        assert entered["first"].wait(timeout=10)  # a.txt is done and its claim given back; b.txt is being redacted
+        nc.files.add_file("a.txt", b"one changed", "text/plain")  # changed since: a later request on a.txt has work
+        second.start()
+        assert entered["second"].wait(timeout=10)  # the second request claimed a.txt and is redacting it
+        release["first"].set()
+        first.join(timeout=10)
+        assert not first.is_alive()
+        # The first request ended while the second holds a.txt: the claim of the second survived its end.
+        with main._ACTIONS_RUNNING_GUARD:
+            assert ("admin", a.info.fileid) in main._ACTIONS_RUNNING
+        third.start()
+        third.join(timeout=10)
+        assert not third.is_alive()  # told at once: it does not wait for the file of the second request
+    finally:
+        for event in release.values():
+            event.set()
+        for thread in (first, second, third):
+            if thread.ident is not None:
+                thread.join(timeout=10)
+    assert [subject for subject, _message in nc.notifications.created] == [
+        "Redacted copy of a.txt saved as a (redacted).txt",
+        "Redacted copy of b.txt saved as b (redacted).txt",
+        "a.txt is already being redacted",
+        "Redacted copy of a.txt saved as a (redacted 2).txt",
+    ]
+    assert nc.files.upload_log == ["a (redacted).txt", "b (redacted).txt", "a (redacted 2).txt"]
+    assert not main._ACTIONS_RUNNING
+
+
+def test_a_selection_that_names_a_file_twice_redacts_it_once_and_drops_it_once(monkeypatch):
+    """One node, one claim: a file that a selection names twice is redacted once, and said once when it is busy."""
+    nc = FakeNc()
+    node = nc.files.add_file("a.txt", b"one", "text/plain")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    twice = [action_info(node, "file"), action_info(node, "file")]
+    main.redact_files("admin", twice)
+    assert nc.files.upload_log == ["a (redacted).txt"]
+    assert nc.notifications.created == [("Redacted copy of a.txt saved as a (redacted).txt", "")]
+
+    nc.files.add_file("a.txt", b"one changed", "text/plain")
+    started = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(main, "redact_text", slow_until(started, release))
+    first = threading.Thread(target=main.redact_files, args=("admin", twice), name="first")
+    first.start()
+    try:
+        assert started.wait(timeout=10)
+        # The file is busy: the request is dropped as a whole and says so for the one file.
+        main.redact_files("admin", twice)
+    finally:
+        release.set()
+        first.join(timeout=10)
+    assert not first.is_alive()
+    assert nc.notifications.created[1:] == [
+        ("a.txt is already being redacted", DROPPED_REQUEST),
+        ("Redacted copy of a.txt saved as a (redacted 2).txt", ""),
+    ]
+    assert nc.files.upload_log == ["a (redacted).txt", "a (redacted 2).txt"]
+    assert not main._ACTIONS_RUNNING
+
+
 def test_an_action_of_another_user_on_the_same_node_is_not_dropped(monkeypatch):
     """The claim is per user: two users may act on one file; the lock of the file keeps their copies unique."""
     nc = FakeNc()
