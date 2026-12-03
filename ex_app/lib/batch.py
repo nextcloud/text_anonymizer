@@ -334,9 +334,9 @@ def redact_folder(
     """Redact every text file under ``folder`` recursively, writing each copy next to its original.
 
     Files are processed one at a time; a failing file is recorded and the run continues, so files redacted
-    before the failure keep their copies. A file whose redacted copy already exists and is newer than the
-    original is skipped, so a repeated action on an unchanged folder is a no-op. ``on_progress`` is called
-    with ``(index, total, filename)`` before each file is processed.
+    before the failure keep their copies. A redacted copy is skipped whatever its age, and a file whose
+    redacted copy is newer than itself is skipped too, so a repeated action on an unchanged folder is a
+    no-op. ``on_progress`` is called with ``(index, total, filename)`` before each file is processed.
     """
     if redact is None:
         redact = redact_text
@@ -349,6 +349,9 @@ def redact_folder(
         if on_progress is not None:
             on_progress(index, total, node.name)
         try:
+            if is_redacted_copy(node.user_path):
+                report.results.append(FileResult(node, STATUS_SKIPPED, "a redacted copy is never redacted again"))
+                continue
             detail = redact_file_copy(nc, node, redact)
         except UnicodeDecodeError:
             report.results.append(FileResult(node, STATUS_FAILED, "not a UTF-8 encoded text file"))
