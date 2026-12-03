@@ -97,7 +97,7 @@ REDACT_PII_PROVIDER = TaskProcessingProvider(
     optional_output_shape=[
         ShapeDescriptor(
             name="mapping",
-            description="JSON object mapping each pseudonymization placeholder to its original value",
+            description="JSON object mapping",
             shape_type=ShapeType.TEXT,
         )
     ],

@@ -238,6 +238,8 @@ def test_redact_task_mode_and_mapping_shapes() -> None:
         ("Reversible", "reversible"),
     ]
     assert provider.optional_input_shape_defaults == {"mode": "simple"}
-    assert [(d.name, d.shape_type) for d in provider.optional_output_shape] == [("mapping", ShapeType.TEXT)]
+    assert [(d.name, d.description, d.shape_type) for d in provider.optional_output_shape] == [
+        ("mapping", "JSON object mapping", ShapeType.TEXT),
+    ]
     assert [(d.name, d.shape_type) for d in main.REDACT_PII_TASK_TYPE.output_shape] == [("output", ShapeType.TEXT)]
     assert [(d.name, d.shape_type) for d in main.REDACT_PII_TASK_TYPE.input_shape] == [("input", ShapeType.TEXT)]
