@@ -19,10 +19,12 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from anonymizer import contains_pii, detect_pii, pseudonymize_text, redact_text
+from batch import LOGGER as BATCH_LOGGER
+from batch import oversize_detail, path_exists, redact_file_copy
 from fastapi import BackgroundTasks, Depends, FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from nc_py_api import AsyncNextcloudApp, NextcloudApp, NextcloudException
+from nc_py_api import AsyncNextcloudApp, NextcloudApp
 from nc_py_api.ex_app import (
     AppAPIAuthMiddleware,
     LogLvl,
@@ -71,7 +73,7 @@ def log_at_nextcloud_level(nc: NextcloudApp) -> None:
     """
     with suppress(KeyError, IndexError, TypeError, ValueError):
         level = LOG_LEVELS[int(nc.capabilities["app_api"]["loglevel"])]
-        for logger in (LOGGER,):
+        for logger in (LOGGER, BATCH_LOGGER):
             logger.setLevel(level)
 
 
@@ -84,7 +86,7 @@ def configure_logging() -> logging.handlers.QueueListener:
     Nextcloud logs debug. Libraries log one INFO line per request or per redaction and are not sent at all.
     """
     log_queue: queue.Queue[logging.LogRecord] = queue.Queue(LOG_QUEUE_SIZE)
-    for logger in (LOGGER,):
+    for logger in (LOGGER, BATCH_LOGGER):
         logger.setLevel(logging.INFO)
         logger.addHandler(_LogQueueHandler(log_queue))
     nextcloud_handler = setup_nextcloud_logging()
@@ -321,17 +323,6 @@ FILES_ACTIONS = [
 ]
 
 
-def path_exists(nc: NextcloudApp, user_path: str) -> bool:
-    try:
-        nc.files.by_path(user_path)
-    except NextcloudException as e:
-        # WebDAV lookups raise a plain NextcloudException for a missing path, not NextcloudExceptionNotFound.
-        if e.status_code == 404:
-            return False
-        raise
-    return True
-
-
 def copy_paths(nc: NextcloudApp, user_path: str, kind: str, companions: tuple[str, ...] = ()) -> tuple[str, ...]:
     """Return free paths next to ``user_path`` for its ``kind`` copy and for the ``companions`` written beside it.
 
@@ -352,18 +343,13 @@ def copy_paths(nc: NextcloudApp, user_path: str, kind: str, companions: tuple[st
         number += 1
 
 
-def redacted_copy_path(nc: NextcloudApp, user_path: str) -> str:
-    """Return a free path next to ``user_path`` for the redacted copy, e.g. ``notes (redacted).txt``."""
-    return copy_paths(nc, user_path, "redacted")[0]
-
-
 def pseudonymized_copy_paths(nc: NextcloudApp, user_path: str) -> tuple[str, str]:
     """Return free paths for the pseudonymized copy, e.g. ``notes (pseudonymized).txt``, and for its mapping."""
     return copy_paths(nc, user_path, "pseudonymized", (".mapping.json",))
 
 
-# Held from choosing the name of a copy until the copy, and with a pseudonymized copy its mapping, is written: two
-# actions running at the same time in this process thus never write the same file. The analysis runs outside of it.
+# Held from choosing the names of a pseudonymized copy and its mapping until both are written: two actions running at
+# the same time in this process thus never write the same file. The analysis runs outside of it.
 COPY_WRITE_LOCK = threading.Lock()
 
 
@@ -381,20 +367,6 @@ def download_text(nc: NextcloudApp, node: FsNode) -> str:
         return content.decode("utf-8")
     except UnicodeDecodeError as e:
         raise NotUtf8Error(f"{node.user_path}: {e}") from e
-
-
-def redact_node(nc: NextcloudApp, node: FsNode) -> str:
-    """Write a redacted copy of the text file ``node`` next to it and return the copy's path.
-
-    Raises ``NotUtf8Error`` when ``node`` is not UTF-8 encoded text. The name of the copy is chosen after the analysis
-    and while ``COPY_WRITE_LOCK`` is held, until the copy is written.
-    """
-    text = download_text(nc, node)
-    redacted = redact_text(text)
-    with COPY_WRITE_LOCK:
-        copy_path = redacted_copy_path(nc, node.user_path)
-        nc.files.upload(copy_path, redacted)
-    return copy_path
 
 
 class OrphanedCopyError(Exception):
@@ -452,13 +424,21 @@ def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
         if node is None or node.is_dir:
             notify(nc, failure, "The file could not be found.")
             return
-        copy_path = redact_node(nc, node)
-    except NotUtf8Error:
+        reason = oversize_detail(node.info.size)
+        if reason is not None:
+            notify(nc, failure, f"The file is {reason} and was skipped.")
+            return
+        # The Files action has no language input surface; English is redact_text's default.
+        copy_path = redact_file_copy(nc, node, redact_text)
+    except UnicodeDecodeError:
         notify(nc, failure, "The file is not a UTF-8 encoded text file.")
         return
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to redact file {file_info.fileId}: {e}")
         notify(nc, failure, "An unexpected error occurred.")
+        return
+    if copy_path is None:
+        notify(nc, f"A redacted copy of {node.name} is already up to date")
         return
     notify(nc, f"Redacted copy of {node.name} saved as {posixpath.basename(copy_path)}")
 

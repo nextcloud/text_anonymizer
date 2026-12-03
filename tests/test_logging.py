@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 from nc_py_api.ex_app import LogLvl
 
+import batch
 import main
 
 
@@ -36,7 +37,7 @@ def logging_to(posted: list, stall: float = 0.0, gate: threading.Event | None = 
             if gate is not None:
                 gate.wait(timeout=30)
 
-    loggers = (main.LOGGER,)
+    loggers = (main.LOGGER, batch.LOGGER)
     saved = [(logger, logger.handlers[:], logger.level) for logger in loggers]
     root = logging.getLogger()
     root_handlers, root_level = root.handlers[:], root.level
@@ -113,10 +114,10 @@ def test_an_action_logs_at_the_level_nextcloud_publishes_to_its_user(monkeypatch
     with logging_to([]):
         nc.capabilities = {"app_api": {"version": "35.0.0"}}  # as answered while no user is set, at the startup
         main.process_files("admin", [], lambda _nc, _file_info: None)
-        assert main.LOGGER.level == logging.WARNING
+        assert (main.LOGGER.level, batch.LOGGER.level) == (logging.WARNING, logging.WARNING)
         nc.capabilities = {"app_api": {"loglevel": 0}}
         main.process_files("admin", [], lambda _nc, _file_info: None)
-        assert main.LOGGER.level == logging.DEBUG
+        assert (main.LOGGER.level, batch.LOGGER.level) == (logging.DEBUG, logging.DEBUG)
 
 
 def test_no_line_is_posted_from_the_event_loops_thread():
