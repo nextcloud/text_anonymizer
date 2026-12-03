@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 from nc_py_api import NextcloudException
+from nc_py_api.ex_app import LogLvl
 from nc_py_api.files import ActionFileInfo, FsNode
 import batch
 import main
@@ -25,6 +26,8 @@ from batch import (
     max_file_bytes,
     redact_folder,
 )
+from test_logging import logging_to
+
 NO_LIMIT = 10**9
 
 
@@ -49,6 +52,10 @@ class FakeFiles:
         self.nodes: dict[str, FsNode] = {}
         self.contents: dict[str, bytes] = {}
         self.uploads: dict[str, bytes] = {}
+        #: Every upload in order, also the second one to the same path, which ``uploads`` would hide.
+        self.upload_log: list[str] = []
+        #: The folders listed so far, in order: a listing is a request, and a folder run should make one per folder.
+        self.listdir_log: list[str] = []
         self.downloads: list[str] = []
         #: Folders whose listing fails, as it does for an external storage that is unavailable.
         self.unlistable: set[str] = set()
@@ -97,6 +104,7 @@ class FakeFiles:
         parent = (path.user_path if isinstance(path, FsNode) else path).strip("/")
         if parent in self.unlistable:
             raise NextcloudException(503, "Storage is temporarily unavailable")
+        self.listdir_log.append(parent)
         folder = f"{parent}/" if parent else ""
         return [node for user_path, node in self.nodes.items() if _parent_path(user_path) == folder]
 
@@ -118,6 +126,7 @@ class FakeFiles:
     def upload(self, path: str, content) -> FsNode:
         data = content.encode() if isinstance(content, str) else content
         self.uploads[path] = data
+        self.upload_log.append(path)
         # Each upload is a minute later than the previous one, as on a real storage.
         uploaded_at = self.UPLOADED_AT + datetime.timedelta(minutes=len(self.uploads) - 1)
         return self.add_file(path, data, "text/plain", last_modified=uploaded_at)
@@ -1286,3 +1295,28 @@ def test_the_single_file_action_says_saved_when_only_the_record_failed(monkeypat
     assert list(nc.files.uploads) == ["notes (redacted).txt"]
     assert nc.notifications.created == [("Redacted copy of notes.txt saved as notes (redacted).txt", "")]
     assert nc.logs == []
+
+
+def test_the_progress_of_a_folder_run_is_debug_and_reaches_nextcloud_while_nextcloud_logs_debug():
+    """The progress stays available to an administrator who turns Nextcloud's loglevel to debug."""
+    posted = []
+    with logging_to(posted, loglevel=0):
+        main._log_batch_progress(3, 300, "c.txt")
+    assert [(level, message) for _thread, level, message in posted] == [(LogLvl.DEBUG, "Redacting c.txt (3 of 300)")]
+
+
+def test_a_folder_run_sends_its_warnings_and_nothing_per_file():
+    """Each line sent is one request, so a run sends its warnings and errors only: nothing for a file that goes well."""
+    nc, docs = build_folder_tree([(f"docs/{number:03d}.txt", b"one", "text/plain") for number in range(300)])
+    nc.files.add_file("docs/huge.txt", b"x" * 100, "text/plain")
+    nc.files.add_dir("docs/broken")
+    nc.files.unlistable.add("docs/broken")
+    posted = []
+    with logging_to(posted):
+        report = redact_folder(nc, docs, redact=fake_redact, on_progress=main._log_batch_progress, max_bytes=50)
+    assert len(report.redacted) == 300 and len(report.skipped) == 1 and len(report.unreadable_folders) == 1
+    not_listed = "Skipped docs/broken/: the folder could not be listed ([503] Storage is temporarily unavailable)"
+    assert [(level, message) for _thread, level, message in posted] == [
+        (LogLvl.WARNING, "Skipped docs/huge.txt: larger than 50 bytes"),
+        (LogLvl.WARNING, not_listed),
+    ]

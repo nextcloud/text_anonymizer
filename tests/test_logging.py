@@ -79,12 +79,14 @@ def test_nothing_below_the_level_nextcloud_logs_at_is_sent(caplog):
     """Every line sent is one request, whatever its level, and Nextcloud drops a line below its loglevel after it."""
     posted = []
     with logging_to(posted, loglevel=2):
+        main._log_batch_progress(3, 300, "c.txt")
         main.LOGGER.info("Skipped docs/a.txt: a line at INFO")
         main.LOGGER.warning("Skipped docs/huge.txt: larger than 10.0 MB")
     assert [(level, message) for _thread, level, message in posted] == [
         (LogLvl.WARNING, "Skipped docs/huge.txt: larger than 10.0 MB"),
     ]
     # The lower lines are not produced at all at this level, so no handler could send or show one.
+    assert "Redacting c.txt (3 of 300)" not in caplog.text
     assert "a line at INFO" not in caplog.text
     assert "Skipped docs/huge.txt: larger than 10.0 MB" in caplog.text
 
