@@ -10,7 +10,6 @@ import logging.handlers
 import os
 import posixpath
 import queue
-import re
 import threading
 import time
 from contextlib import asynccontextmanager, suppress
@@ -18,10 +17,12 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from anonymizer import contains_pii, detect_pii, pseudonymize_text, redact_text
+from batch import LOGGER as BATCH_LOGGER
+from batch import oversize_detail, redact_file_copy
 from fastapi import BackgroundTasks, Depends, FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from nc_py_api import AsyncNextcloudApp, NextcloudApp, NextcloudException
+from nc_py_api import AsyncNextcloudApp, NextcloudApp
 from nc_py_api.ex_app import (
     AppAPIAuthMiddleware,
     LogLvl,
@@ -70,7 +71,7 @@ def log_at_nextcloud_level(nc: NextcloudApp) -> None:
     """
     with suppress(KeyError, IndexError, TypeError, ValueError):
         level = LOG_LEVELS[int(nc.capabilities["app_api"]["loglevel"])]
-        for logger in (LOGGER,):
+        for logger in (LOGGER, BATCH_LOGGER):
             logger.setLevel(level)
 
 
@@ -83,7 +84,7 @@ def configure_logging() -> logging.handlers.QueueListener:
     Nextcloud logs debug. Libraries log one INFO line per request or per redaction and are not sent at all.
     """
     log_queue: queue.Queue[logging.LogRecord] = queue.Queue(LOG_QUEUE_SIZE)
-    for logger in (LOGGER,):
+    for logger in (LOGGER, BATCH_LOGGER):
         logger.setLevel(logging.INFO)
         logger.addHandler(_LogQueueHandler(log_queue))
     nextcloud_handler = setup_nextcloud_logging()
@@ -306,34 +307,6 @@ REDACT_FILE_ACTION_MIME = "text/"
 # AppAPI passes an unset default action to the Files app as `null`, which the Files app treats as a default action.
 # Ordering after the built-in "Download" action (30) keeps any real default action, e.g. "View", ahead of this one.
 REDACT_FILE_ACTION_ORDER = 31
-REDACTED_SUFFIX_RE = re.compile(r" \(redacted(?: \d+)?\)$")
-
-
-def path_exists(nc: NextcloudApp, user_path: str) -> bool:
-    try:
-        nc.files.by_path(user_path)
-    except NextcloudException as e:
-        # WebDAV lookups raise a plain NextcloudException for a missing path, not NextcloudExceptionNotFound.
-        if e.status_code == 404:
-            return False
-        raise
-    return True
-
-
-def redacted_copy_path(nc: NextcloudApp, user_path: str) -> str:
-    """Return a free path next to ``user_path`` for the redacted copy, e.g. ``notes (redacted).txt``.
-
-    Redacting an existing copy such as ``notes (redacted).txt`` yields ``notes (redacted 2).txt``.
-    """
-    directory, name = posixpath.split(user_path)
-    stem, ext = posixpath.splitext(name)
-    stem = REDACTED_SUFFIX_RE.sub("", stem)
-    candidate = posixpath.join(directory, f"{stem} (redacted){ext}")
-    counter = 2
-    while path_exists(nc, candidate):
-        candidate = posixpath.join(directory, f"{stem} (redacted {counter}){ext}")
-        counter += 1
-    return candidate
 
 
 def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
@@ -343,13 +316,19 @@ def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
         if node is None or node.is_dir:
             nc.notifications.create(f"Could not redact {file_info.name}", "The file could not be found.")
             return
+        reason = oversize_detail(node.info.size)
+        if reason is not None:
+            nc.notifications.create(f"Could not redact {node.name}", f"The file is {reason} and was skipped.")
+            return
+        # The Files action has no language input surface; English is redact_text's default.
         try:
-            text = nc.files.download(node).decode("utf-8")
+            copy_path = redact_file_copy(nc, node, redact_text)
         except UnicodeDecodeError:
             nc.notifications.create(f"Could not redact {node.name}", "The file is not a UTF-8 encoded text file.")
             return
-        copy_path = redacted_copy_path(nc, node.user_path)
-        nc.files.upload(copy_path, redact_text(text))
+        if copy_path is None:
+            nc.notifications.create(f"A redacted copy of {node.name} is already up to date")
+            return
         nc.notifications.create(f"Redacted copy of {node.name} saved as {posixpath.basename(copy_path)}")
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to redact file {file_info.fileId}: {e}")
