@@ -6,12 +6,15 @@
 import asyncio
 import json
 import logging
+import logging.handlers
 import os
 import posixpath
+import queue
 import re
 import threading
+import time
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -26,6 +29,7 @@ from nc_py_api.ex_app import (
     anc_app,
     run_app,
     set_handlers,
+    setup_nextcloud_logging,
 )
 from nc_py_api.ex_app.providers.task_processing import (
     ShapeDescriptor,
@@ -39,8 +43,81 @@ from nc_py_api.files import ActionFileInfo, ActionFileInfoEx, FsNode
 LOGGER = logging.getLogger(__name__)
 
 
+# The app's log lines are sent to Nextcloud from a thread of their own, so that no thread that logs waits
+# for the request: neither the event loop, which must stay free for AppAPI's heartbeat, nor a folder run
+# between two files.
+LOG_QUEUE_SIZE = 200
+# How long the shutdown waits for lines that are not sent yet.
+LOG_FLUSH_SECONDS = 2.0
+# The level Nextcloud logs at, indexed by the loglevel AppAPI publishes in its capabilities: 0 debug, 1 info,
+# 2 warning, 3 error, 4 fatal.
+LOG_LEVELS = (logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR, logging.CRITICAL)
+
+
+class _LogQueueHandler(logging.handlers.QueueHandler):
+    """Puts the lines of the app's loggers on the queue of the sending thread."""
+
+    def enqueue(self, record: logging.LogRecord) -> None:
+        # The queue fills when lines come faster than the sender sends them: while Nextcloud does not answer, or
+        # when one folder listing names hundreds of files.
+        with suppress(queue.Full):
+            self.queue.put_nowait(record)
+
+
+def log_at_nextcloud_level(nc: NextcloudApp) -> None:
+    """Log at the level Nextcloud logs at, which AppAPI publishes in the capabilities of a logged-in user.
+
+    The level stays where it is when the capabilities do not carry the loglevel.
+    """
+    with suppress(KeyError, IndexError, TypeError, ValueError):
+        level = LOG_LEVELS[int(nc.capabilities["app_api"]["loglevel"])]
+        for logger in (LOGGER,):
+            logger.setLevel(level)
+
+
+def configure_logging() -> logging.handlers.QueueListener:
+    """Send what the app's own loggers log to nextcloud.log.
+
+    Every line sent is one request to Nextcloud, whatever its level; Nextcloud drops a line below its loglevel
+    after it was sent. So the app logs at that level, which each Files action reads (see
+    ``log_at_nextcloud_level``): the progress of a folder run is DEBUG and reaches nextcloud.log only while
+    Nextcloud logs debug. Libraries log one INFO line per request or per redaction and are not sent at all.
+    """
+    log_queue: queue.Queue[logging.LogRecord] = queue.Queue(LOG_QUEUE_SIZE)
+    for logger in (LOGGER,):
+        logger.setLevel(logging.INFO)
+        logger.addHandler(_LogQueueHandler(log_queue))
+    nextcloud_handler = setup_nextcloud_logging()
+    logging.getLogger().removeHandler(nextcloud_handler)  # nc_py_api attaches it to the root logger
+    sender = logging.handlers.QueueListener(log_queue, nextcloud_handler)
+    sender.start()
+    return sender
+
+
+def _stop_sender(sender: logging.handlers.QueueListener) -> None:
+    # A full queue refuses the stop sign of the listener until the listener has sent a line.
+    while True:
+        try:
+            sender.stop()
+        except queue.Full:
+            time.sleep(0.05)
+        else:
+            return
+
+
+def flush_logs(sender: logging.handlers.QueueListener) -> None:
+    """Send what is queued before the app ends, but wait at most ``LOG_FLUSH_SECONDS``.
+
+    A sender that waits for the answer of a request it has already made is left to end with the process.
+    """
+    stopper = threading.Thread(target=_stop_sender, args=(sender,), daemon=True)
+    stopper.start()
+    stopper.join(LOG_FLUSH_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    log_sender = configure_logging()
     set_handlers(app, enabled_handler, trigger_handler=trigger_handler)
     if NextcloudApp().enabled_state:
         APP_ENABLED.set()
@@ -48,7 +125,10 @@ async def lifespan(app: FastAPI):
     yield
     SHUTDOWN.set()
     TRIGGER.set()
-    await worker
+    try:
+        await worker
+    finally:
+        flush_logs(log_sender)
 
 
 APP = FastAPI(lifespan=lifespan)
@@ -421,6 +501,7 @@ def process_files(
     """Run ``process_file`` on each file as the user who triggered the action, so Nextcloud checks their permissions."""
     nc = NextcloudApp()
     nc.set_user(user_id)
+    log_at_nextcloud_level(nc)  # the capabilities of the user are fetched by set_user; this costs no request
     for file_info in files:
         process_file(nc, file_info)
 
