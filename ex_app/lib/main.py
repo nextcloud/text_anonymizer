@@ -12,6 +12,7 @@ import posixpath
 import queue
 import threading
 import time
+from collections.abc import Iterable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any
@@ -19,7 +20,7 @@ from typing import Annotated, Any
 import batch
 from anonymizer import contains_pii, detect_pii, pseudonymize_text, redact_text
 from batch import LOGGER as BATCH_LOGGER
-from batch import OversizeFileError, redact_file_copy
+from batch import BatchReport, OversizeFileError, redact_file_copy, redact_folder
 from fastapi import BackgroundTasks, Depends, FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -302,9 +303,13 @@ async def process_tasks() -> None:
 
 
 REDACT_FILE_ACTION_NAME = "redact_pii_file"
+REDACT_FOLDER_ACTION_NAME = "redact_pii_folder"
 REDACT_FILE_ACTION_HANDLER = "/redact_file"
 # AppAPI matches by substring, so "text/" matches all text/* types but not e.g. ODT documents.
 REDACT_FILE_ACTION_MIME = "text/"
+# The Files app gives every folder the MIME type "httpd/unix-directory"; "dir" alone would also match file
+# types such as "application/x-director".
+REDACT_FOLDER_ACTION_MIME = "unix-directory"
 # AppAPI passes an unset default action to the Files app as `null`, which the Files app treats as a default action.
 # Ordering after the built-in "Download" action (30) keeps any real default action, e.g. "View", ahead of this one.
 REDACT_FILE_ACTION_ORDER = 31
@@ -338,12 +343,116 @@ def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
         nc.notifications.create(f"Could not redact {file_info.name}", "An unexpected error occurred.")
 
 
+def _log_batch_progress(index: int, total: int, name: str) -> None:
+    # One line per file would be one request per file: DEBUG, so that it is sent only while Nextcloud logs debug.
+    LOGGER.debug("Redacting %s (%d of %d)", name, index, total)
+
+
+def redact_folder_action(nc: NextcloudApp, dir_info: ActionFileInfo) -> None:
+    """Redact every text file under the folder recursively and notify the user with one summary."""
+    try:
+        node = nc.files.by_id(dir_info.fileId)
+        if node is None or not node.is_dir:
+            nc.notifications.create(f"Could not redact text files in {dir_info.name}", "The folder could not be found.")
+            return
+        # The permissions of this folder are known here; a subfolder in which nothing can be created fails file by file.
+        if not node.is_creatable:
+            LOGGER.warning("Not redacting %s: no file can be created in this folder", node.user_path)
+            nc.notifications.create(
+                f"Could not redact text files in {dir_info.name}",
+                "No file can be created in this folder, so no redacted copy can be written.",
+            )
+            return
+        # A Files action has no task ID, so task progress cannot be reported through TaskProcessing;
+        # each file is reported through the progress callback instead. Files actions also have no
+        # language input surface, so the batch runs the default English pipeline.
+        report = redact_folder(nc, node, on_progress=_log_batch_progress)
+        notify_batch_summary(nc, report)
+    except Exception as e:
+        nc.log(LogLvl.ERROR, f"Failed to redact text files in {dir_info.fileId}: {e}")
+        nc.notifications.create(f"Could not redact text files in {dir_info.name}", "An unexpected error occurred.")
+
+
+def notify_batch_summary(nc: NextcloudApp, report: BatchReport) -> None:
+    """Send a single notification summarizing how many files were processed, redacted, failed and skipped."""
+    if not report.found_any:
+        nc.notifications.create(
+            f"No text files in {report.folder_name}",
+            f"No redactable text files were found in {report.folder_name}.",
+        )
+        return
+    # Notification bodies are fetched by every client of the user, so they carry counts only;
+    # the server log names the files that were skipped or failed and the folders that could not be read.
+    message = (
+        f"{report.processed_count} files processed, {len(report.redacted)} redacted, "
+        f"{len(report.failed)} failed, {len(report.skipped)} skipped."
+    )
+    unreadable = len(report.unreadable_folders)
+    if unreadable:
+        message += f" {unreadable} folder{'s' if unreadable > 1 else ''} could not be read."
+    nc.notifications.create(f"Redacted text files in {report.folder_name}", message)
+
+
+# Files actions run as background tasks, and a double click can dispatch the same request twice within about a
+# second. The nodes of a request are claimed when it starts: one on which an action of the same user runs already
+# is left out, as it could only wait for the first one and then report its files as skipped, and the user is told
+# so by a notification. Copies are kept unique by the lock of each original file (see ``redact_file_copy``), which
+# also covers a folder run and a file action on one file.
+_ACTIONS_RUNNING: set[tuple[str, int]] = set()
+_ACTIONS_RUNNING_GUARD = threading.Lock()
+
+
+def _claim_nodes(user_id: str, file_ids: Iterable[int]) -> set[int]:
+    """Claim each node for an action of the user unless one runs already; return the file ids of those."""
+    with _ACTIONS_RUNNING_GUARD:
+        running = {file_id for file_id in file_ids if (user_id, file_id) in _ACTIONS_RUNNING}
+        _ACTIONS_RUNNING.update((user_id, file_id) for file_id in file_ids if file_id not in running)
+    return running
+
+
+def _release_nodes(user_id: str, file_ids: Iterable[int]) -> None:
+    """Give nodes back, so that a later action of the user on them runs."""
+    with _ACTIONS_RUNNING_GUARD:
+        _ACTIONS_RUNNING.difference_update((user_id, file_id) for file_id in file_ids)
+
+
+def notify_actions_running(nc: NextcloudApp, files: list[ActionFileInfo]) -> None:
+    """Tell the user that their request on ``files`` was left out because an action on them runs already."""
+    if len(files) == 1:
+        subject = f"{files[0].name} is already being redacted"
+    else:
+        subject = f"{len(files)} of the selected files are already being redacted"
+    try:
+        nc.notifications.create(
+            subject, "This request was ignored. The result of the one started first comes as a separate notification."
+        )
+    except Exception as e:
+        LOGGER.error("Failed to tell the user that an action on %s runs already: %s", files[0].name, e)
+
+
 def redact_files(user_id: str, files: list[ActionFileInfo]) -> None:
     nc = NextcloudApp()
     nc.set_user(user_id)
     log_at_nextcloud_level(nc)  # the capabilities of the user are fetched by set_user; this costs no request
-    for file_info in files:
-        redact_file(nc, file_info)
+    running = _claim_nodes(user_id, {file_info.fileId for file_info in files})
+    # A selection that names a node twice counts it once, dropped or redacted.
+    dropped = {file_info.fileId: file_info for file_info in files if file_info.fileId in running}
+    todo = {file_info.fileId: file_info for file_info in files if file_info.fileId not in running}
+    if dropped:
+        notify_actions_running(nc, list(dropped.values()))
+    # Each claim is given back once, by the request that made it: once a file's action released its claim it is not
+    # released again at the end, as another request may hold the claim since.
+    held = set(todo)
+    try:
+        for file_id, file_info in todo.items():
+            # AppAPI's Files payload reports directories as "folder" (current files plugin)
+            # or "dir" (older payloads); both dispatch to the folder action.
+            redact = redact_folder_action if file_info.fileType.lower() in ("dir", "folder") else redact_file
+            redact(nc, file_info)
+            _release_nodes(user_id, [file_id])
+            held.remove(file_id)
+    finally:
+        _release_nodes(user_id, held)
 
 
 @APP.post(REDACT_FILE_ACTION_HANDLER)
@@ -372,12 +481,21 @@ def enabled_handler(enabled: bool, nc: NextcloudApp) -> str:
                 icon="img/icon.svg",
                 order=REDACT_FILE_ACTION_ORDER,
             )
+            nc.ui.files_dropdown_menu.register_ex(
+                REDACT_FOLDER_ACTION_NAME,
+                "Redact all text files",
+                REDACT_FILE_ACTION_HANDLER,
+                mime=REDACT_FOLDER_ACTION_MIME,
+                icon="img/icon.svg",
+                order=REDACT_FILE_ACTION_ORDER,
+            )
             APP_ENABLED.set()
         else:
             APP_ENABLED.clear()
             for provider, _ in TASK_PROCESSING_PROVIDERS:
                 nc.providers.task_processing.unregister(provider.id)
             nc.ui.files_dropdown_menu.unregister(REDACT_FILE_ACTION_NAME)
+            nc.ui.files_dropdown_menu.unregister(REDACT_FOLDER_ACTION_NAME)
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to {'register' if enabled else 'unregister'} app features: {e}")
         # A non-empty string is shown to the Nextcloud administrator as an error.

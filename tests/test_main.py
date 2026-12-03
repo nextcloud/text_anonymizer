@@ -118,8 +118,11 @@ def test_enabled_handler_registers_features(events):
         "text_anonymizer:redact_pii",
         "text_anonymizer:contains_pii",
     ]
-    nc.ui.files_dropdown_menu.register_ex.assert_called_once()
-    assert nc.ui.files_dropdown_menu.register_ex.call_args.args[0] == main.REDACT_FILE_ACTION_NAME
+    actions = nc.ui.files_dropdown_menu.register_ex.call_args_list
+    assert [(action.args, action.kwargs["mime"]) for action in actions] == [
+        ((main.REDACT_FILE_ACTION_NAME, "Redact text", main.REDACT_FILE_ACTION_HANDLER), "text/"),
+        ((main.REDACT_FOLDER_ACTION_NAME, "Redact all text files", main.REDACT_FILE_ACTION_HANDLER), "unix-directory"),
+    ]
     assert main.APP_ENABLED.is_set()
 
 
@@ -135,7 +138,8 @@ def test_enabled_handler_unregisters_features(events):
         "text_anonymizer:redact_pii",
         "text_anonymizer:contains_pii",
     ]
-    nc.ui.files_dropdown_menu.unregister.assert_called_once_with(main.REDACT_FILE_ACTION_NAME)
+    unregistered = [call.args[0] for call in nc.ui.files_dropdown_menu.unregister.call_args_list]
+    assert unregistered == [main.REDACT_FILE_ACTION_NAME, main.REDACT_FOLDER_ACTION_NAME]
     assert not main.APP_ENABLED.is_set()
 
 
