@@ -218,3 +218,29 @@ def test_lifespan_flushes_the_logs_after_the_worker_ended(monkeypatch):
     asyncio.run(run())
     # The worker task starts when the event loop next runs, i.e. after the app is up.
     assert events == ["configured", "app up", "worker started", "worker ended", "flushed"]
+
+
+def test_lifespan_flushes_the_logs_also_when_the_worker_raises(monkeypatch):
+    """The lines the worker queued before it died are sent too: the flush does not depend on how the worker ended."""
+    events = []
+    listener = object()
+    monkeypatch.setattr(main, "configure_logging", lambda: events.append("configured") or listener)
+    monkeypatch.setattr(main, "flush_logs", lambda sender: events.append("flushed" if sender is listener else "other"))
+    monkeypatch.setattr(main, "set_handlers", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main, "NextcloudApp", lambda: SimpleNamespace(enabled_state=True))
+    monkeypatch.setattr(main, "SHUTDOWN", threading.Event())
+
+    async def worker():
+        events.append("worker started")
+        await asyncio.sleep(0.01)
+        raise RuntimeError("the worker died")
+
+    monkeypatch.setattr(main, "process_tasks", worker)
+
+    async def run():
+        async with main.lifespan(main.APP):
+            events.append("app up")
+
+    with pytest.raises(RuntimeError, match="the worker died"):
+        asyncio.run(run())
+    assert events == ["configured", "app up", "worker started", "flushed"]
