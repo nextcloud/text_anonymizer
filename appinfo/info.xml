@@ -25,7 +25,7 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 
 - English only.
 - Detection is not perfect: some sensitive text may be missed and some harmless text may be redacted. Check the output before relying on it.
-- Redaction cannot be undone in its default mode. The detection task's output and the mapping that the reversible mode returns hold the original values, so keep them as private as the original.
+- The detection task's output and the mapping that the reversible mode returns hold the original values, so keep them as private as the original.
 - The Files action only supports UTF-8 encoded plain text files, not documents such as ODT, DOCX or PDF.
 - Tasks are processed one at a time on the CPU.
 - No settings yet.

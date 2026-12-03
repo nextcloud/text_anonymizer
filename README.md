@@ -52,12 +52,9 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
   will be missed.
 - **Detection is not perfect.** Presidio combines pattern matching with a statistical model, so it can miss entities
   and flag text that is not sensitive. Check the output before relying on it, especially for sensitive data.
-- **Redaction cannot be undone.** In the default mode, every entity of the same type gets the same placeholder, so the
-  output does not show whether two `<PERSON>` placeholders refer to the same person, and the original values cannot be
-  recovered from it. The `reversible` mode keeps them recoverable through its mapping, which therefore holds the
-  original values and needs the same care as the input.
-- **Detection output contains the sensitive values.** The "Detect sensitive text" task returns the values it found,
-  so its output needs the same care as the input.
+- **Detection output and the reversible mapping contain the sensitive values.** The "Detect sensitive text" task
+  returns the values it found, and the reversible mode of the redact task returns the mapping from its placeholders to
+  the original values, so both need the same care as the input.
 - **Only plain text files.** The Files action is offered only for `text/*` files and only works with UTF-8 encoded
   content. Documents such as ODT, DOCX or PDF are not supported.
 - **One task at a time.** Tasks are processed one after another, on the CPU only. The first task after the app starts
