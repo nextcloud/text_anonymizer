@@ -85,22 +85,15 @@ REDACT_PII_PROVIDER = TaskProcessingProvider(
     name="TextAnonymizer PII Redactor",
     task_type=REDACT_PII_TASK_TYPE.id,
     optional_input_shape=[
-        ShapeDescriptor(
-            name="mode",
-            description=(
-                "Replace PII with plain placeholders, or number unique entities per type"
-                " and report a reversible mapping"
-            ),
-            shape_type=ShapeType.ENUM,
-        ),
+        ShapeDescriptor(name="mode", description="Redaction mode", shape_type=ShapeType.ENUM),
     ],
     optional_input_shape_enum_values={
         "mode": [
-            ShapeEnumValue(name="Redact", value="redact"),
-            ShapeEnumValue(name="Pseudonymize", value="pseudonymize"),
+            ShapeEnumValue(name="Simple", value="simple"),
+            ShapeEnumValue(name="Reversible", value="reversible"),
         ],
     },
-    optional_input_shape_defaults={"mode": "redact"},
+    optional_input_shape_defaults={"mode": "simple"},
     optional_output_shape=[
         ShapeDescriptor(
             name="mapping",
@@ -143,7 +136,7 @@ def handle_contains_pii(task_input: dict[str, Any], on_progress=None) -> dict[st
 
 
 def handle_redact_pii(task_input: dict[str, Any], on_progress=None) -> dict[str, str]:
-    if task_input.get("mode", "redact") == "pseudonymize":
+    if task_input.get("mode", "simple") == "reversible":
         output, mapping = pseudonymize_text(task_input["input"], on_progress=on_progress)
         return {"output": output, "mapping": json.dumps(mapping, ensure_ascii=False)}
     return {"output": redact_text(task_input["input"], on_progress=on_progress)}

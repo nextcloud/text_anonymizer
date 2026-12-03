@@ -99,7 +99,7 @@ def test_task_type_descriptions_say_what_tells_the_tasks_apart() -> None:
 
 def test_pseudonymize_mode_numbers_unique_entities(monkeypatch) -> None:
     set_engines(monkeypatch, *TEXT_RULES)
-    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": TEXT, "mode": "pseudonymize"})
+    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": TEXT, "mode": "reversible"})
     assert output["output"] == "<PERSON_1> met <PERSON_2> at <EMAIL_ADDRESS_1>."
     assert json.loads(output["mapping"]) == {
         "<PERSON_1>": "Alice",
@@ -119,7 +119,7 @@ def test_pseudonymize_mode_keys_are_the_placeholders_of_the_text(monkeypatch) ->
     names = ["Alice", "Bob", "Carol", "Dave", "Erin", "Frank", "Grace", "Heidi", "Ivan", "Judy", "Mallory", "Niaj"]
     text = " ".join(f"{name} was there." for name in names)
     set_engines(monkeypatch, ("PERSON", "|".join(names), 0.9))
-    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": text, "mode": "pseudonymize"})
+    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": text, "mode": "reversible"})
     mapping = json.loads(output["mapping"])
 
     assert list(mapping) == [f"<PERSON_{number}>" for number in range(1, 13)]
@@ -129,7 +129,7 @@ def test_pseudonymize_mode_keys_are_the_placeholders_of_the_text(monkeypatch) ->
 def test_pseudonymize_mode_skips_a_placeholder_the_text_holds(monkeypatch) -> None:
     text = "Template uses <PERSON_1>; contact Alice."
     set_engines(monkeypatch, ("PERSON", "Alice", 0.9))
-    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": text, "mode": "pseudonymize"})
+    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": text, "mode": "reversible"})
 
     assert output["output"] == "Template uses <PERSON_1>; contact <PERSON_2>."
     assert json.loads(output["mapping"]) == {"<PERSON_2>": "Alice"}
@@ -165,7 +165,7 @@ ONLY_ALICE = [("PERSON", "Alice")]
 )
 def test_pseudonymize_mode_restores_a_text_that_holds_placeholders(monkeypatch, text, entities, expected) -> None:
     set_engines(monkeypatch, *((entity_type, re.escape(value), 0.9) for entity_type, value in entities))
-    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": text, "mode": "pseudonymize"})
+    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": text, "mode": "reversible"})
     mapping = json.loads(output["mapping"])
 
     assert mapping == expected
@@ -177,7 +177,7 @@ def test_pseudonymize_mode_restores_a_text_that_holds_placeholders(monkeypatch, 
 def test_pseudonymize_mode_skips_fifty_thousand_placeholders(monkeypatch) -> None:
     text = " ".join(f"<PERSON_{number}>" for number in range(1, 50_001)) + " Alice"
     set_engines(monkeypatch, ("PERSON", "Alice", 0.9))
-    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": text, "mode": "pseudonymize"})
+    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": text, "mode": "reversible"})
 
     assert json.loads(output["mapping"]) == {"<PERSON_50001>": "Alice"}
     assert restore(output["output"], json.loads(output["mapping"])) == text
@@ -186,7 +186,7 @@ def test_pseudonymize_mode_skips_fifty_thousand_placeholders(monkeypatch) -> Non
 def test_pseudonymize_mode_reuses_placeholders_for_repeated_values(monkeypatch) -> None:
     text = "Bob met Alice. Bob left."
     set_engines(monkeypatch, ("PERSON", "Bob|Alice", 0.9))
-    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": text, "mode": "pseudonymize"})
+    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": text, "mode": "reversible"})
     assert output["output"] == "<PERSON_1> met <PERSON_2>. <PERSON_1> left."
     assert json.loads(output["mapping"]) == {"<PERSON_1>": "Bob", "<PERSON_2>": "Alice"}
 
@@ -194,7 +194,7 @@ def test_pseudonymize_mode_reuses_placeholders_for_repeated_values(monkeypatch) 
 def test_pseudonymize_mode_resolves_overlapping_entities(monkeypatch) -> None:
     text = "John Smith"
     set_engines(monkeypatch, ("LOCATION", "John", 0.8), ("PERSON", "John Smith", 0.9))
-    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": text, "mode": "pseudonymize"})
+    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": text, "mode": "reversible"})
     assert output["output"] == "<PERSON_1>"
     assert json.loads(output["mapping"]) == {"<PERSON_1>": "John Smith"}
 
@@ -210,7 +210,7 @@ def test_pseudonymize_mode_resolves_overlaps_with_the_shared_helper(monkeypatch)
         return items
 
     monkeypatch.setattr(anonymizer, "_resolve_overlaps", spy)
-    main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": TEXT, "mode": "pseudonymize"})
+    main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": TEXT, "mode": "reversible"})
 
     assert len(resolved) == 1
     assert sorted(resolved[0]) == [("EMAIL_ADDRESS", 17, 32), ("PERSON", 0, 5), ("PERSON", 10, 13)]
@@ -218,26 +218,26 @@ def test_pseudonymize_mode_resolves_overlaps_with_the_shared_helper(monkeypatch)
 
 def test_pseudonymize_mode_without_pii_reports_empty_mapping(monkeypatch) -> None:
     set_engines(monkeypatch)
-    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": "Nothing here.", "mode": "pseudonymize"})
+    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": "Nothing here.", "mode": "reversible"})
     assert output == {"output": "Nothing here.", "mapping": "{}"}
 
 
 def test_redact_handler_with_explicit_mode_reports_no_mapping(monkeypatch) -> None:
     set_engines(monkeypatch, *TEXT_RULES)
-    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": TEXT, "mode": "redact"})
+    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": TEXT, "mode": "simple"})
     assert output == {"output": "<PERSON> met <PERSON> at <EMAIL_ADDRESS>."}
 
 
 def test_redact_task_mode_and_mapping_shapes() -> None:
     provider = main.REDACT_PII_PROVIDER
-    assert [(d.name, d.shape_type) for d in provider.optional_input_shape] == [
-        ("mode", ShapeType.ENUM),
+    assert [(d.name, d.description, d.shape_type) for d in provider.optional_input_shape] == [
+        ("mode", "Redaction mode", ShapeType.ENUM),
     ]
     assert [(v.name, v.value) for v in provider.optional_input_shape_enum_values["mode"]] == [
-        ("Redact", "redact"),
-        ("Pseudonymize", "pseudonymize"),
+        ("Simple", "simple"),
+        ("Reversible", "reversible"),
     ]
-    assert provider.optional_input_shape_defaults == {"mode": "redact"}
+    assert provider.optional_input_shape_defaults == {"mode": "simple"}
     assert [(d.name, d.shape_type) for d in provider.optional_output_shape] == [("mapping", ShapeType.TEXT)]
     assert [(d.name, d.shape_type) for d in main.REDACT_PII_TASK_TYPE.output_shape] == [("output", ShapeType.TEXT)]
     assert [(d.name, d.shape_type) for d in main.REDACT_PII_TASK_TYPE.input_shape] == [("input", ShapeType.TEXT)]

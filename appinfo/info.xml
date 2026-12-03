@@ -15,7 +15,7 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 ### Features
 
 - **Detect sensitive text**: a TaskProcessing task that lists each distinct PII entity found in a text.
-- **Redact sensitive text**: a TaskProcessing task that replaces each PII entity with a placeholder naming its type, e.g. `Call John at 555-123-4567` becomes `Call <PERSON> at <PHONE_NUMBER>`. Its pseudonymize mode numbers the placeholders per type, e.g. `Call <PERSON_1> at <PHONE_NUMBER_1>`, and returns the mapping from each placeholder to its original value.
+- **Redact sensitive text**: a TaskProcessing task that replaces each PII entity with a placeholder naming its type, e.g. `Call John at 555-123-4567` becomes `Call <PERSON> at <PHONE_NUMBER>`. Its reversible mode numbers the placeholders per type, e.g. `Call <PERSON_1> at <PHONE_NUMBER_1>`, and returns the mapping from each placeholder to its original value.
 - **Contains sensitive text**: a TaskProcessing task that answers only "true" or "false" to whether a text holds personal data. Dates and URLs do not count for it, as they turn up in ordinary sentences. A match inside a URL counts when Presidio scores it above the URL, so an e-mail address, an IBAN or a card number inside a link is found, while a phone number inside a link (0.40 against the link's 0.60) is not.
 - **Redact text files**: a "Redact text" action in Files that saves a redacted copy next to the original text file, which is left unchanged.
 - Detects names, email addresses, phone numbers, locations, dates, credit card numbers, IBANs, IP addresses, URLs and more.
@@ -25,7 +25,7 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 
 - English only.
 - Detection is not perfect: some sensitive text may be missed and some harmless text may be redacted. Check the output before relying on it.
-- Redaction cannot be undone in its default mode. The detection task's output and the mapping that the pseudonymize mode returns hold the original values, so keep them as private as the original.
+- Redaction cannot be undone in its default mode. The detection task's output and the mapping that the reversible mode returns hold the original values, so keep them as private as the original.
 - The Files action only supports UTF-8 encoded plain text files, not documents such as ODT, DOCX or PDF.
 - Tasks are processed one at a time on the CPU.
 - No settings yet.
