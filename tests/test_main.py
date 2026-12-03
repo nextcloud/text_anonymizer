@@ -121,7 +121,7 @@ def test_enabled_handler_registers_features(events):
     actions = nc.ui.files_dropdown_menu.register_ex.call_args_list
     assert [(action.args, action.kwargs["mime"]) for action in actions] == [
         ((main.REDACT_FILE_ACTION_NAME, "Redact text", main.REDACT_FILE_ACTION_HANDLER), "text/"),
-        ((main.REDACT_FOLDER_ACTION_NAME, "Redact all text files", main.REDACT_FILE_ACTION_HANDLER), "dir"),
+        ((main.REDACT_FOLDER_ACTION_NAME, "Redact all text files", main.REDACT_FILE_ACTION_HANDLER), "unix-directory"),
     ]
     assert main.APP_ENABLED.is_set()
 
