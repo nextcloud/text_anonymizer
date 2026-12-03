@@ -67,6 +67,8 @@ class FakeFiles:
 
     def add_dir(self, user_path: str, permissions: str = "RGDNVCK") -> FsNode:
         dir_path = user_path.rstrip("/") + "/"
+        if dir_path in self.nodes:  # a folder keeps its file id, as a server keeps it whatever asks again
+            return self.nodes[dir_path]
         node = FsNode(
             f"files/admin/{dir_path}",
             fileid=self._next_id,
@@ -1385,6 +1387,97 @@ def test_the_copies_of_two_users_of_one_shared_file_are_both_up_to_date(monkeypa
     assert sorted(sharee.files.uploads) == ["notes (redacted 2).txt", "notes (redacted).txt"]
 
 
+def shared_notes() -> tuple[FakeNc, FsNode, FsNode, FakeNc, FsNode]:
+    """The owner's ``docs/notes.txt``, shared as a single file with the sharee, who sees it as ``inbox/notes.txt``."""
+    owner = FakeNc()
+    docs = owner.files.add_dir("docs")
+    original = owner.files.add_file("docs/notes.txt", b"one", "text/plain")
+    sharee = FakeNc()
+    return owner, docs, original, sharee, shared_file(owner, original, sharee, "inbox/notes.txt")
+
+
+def test_a_folder_run_keeps_the_copy_another_user_recorded_since_it_read_the_records(monkeypatch):
+    """The sharee's copy lands in his root, where the owner's run cannot see it; its record must survive the run."""
+    owner, docs, original, sharee, shared = shared_notes()
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    acted = []
+
+    def sharee_acts_meanwhile(index, total, name):
+        # The run has read its records and does not hold the lock of the file yet.
+        if not acted:
+            acted.append(name)
+            main.redact_file(sharee, action_info(shared, "file"))
+
+    report = redact_folder(owner, docs, redact=fake_redact, on_progress=sharee_acts_meanwhile, max_bytes=NO_LIMIT)
+    assert acted == ["notes.txt"] and [result.detail for result in report.redacted] == ["docs/notes (redacted).txt"]
+    assert list(sharee.files.uploads) == ["inbox/notes (redacted).txt"]
+    sharee_copy_id = sharee.files.nodes["inbox/notes (redacted).txt"].file_id
+    owner_copy_id = owner.files.nodes["docs/notes (redacted).txt"].file_id
+    [value] = owner.appconfig_ex.values.values()
+    assert json.loads(value) == {"etag": original.etag_unquoted, "copies": [sharee_copy_id, owner_copy_id]}
+
+    # The sharee's next action finds his copy up to date instead of writing a second one.
+    main.redact_file(sharee, action_info(shared, "file"))
+    assert list(sharee.files.uploads) == ["inbox/notes (redacted).txt"]
+    assert sharee.notifications.created[-1] == ("A redacted copy of notes.txt is already up to date", "")
+
+
+def test_a_folder_run_records_its_copy_at_the_etag_the_file_has_when_it_is_copied(monkeypatch):
+    """A file edited during the run, whose new content the sharee redacts first, gets both copies remembered.
+
+    The record names both copies at the etag of the content they were made from.
+    """
+    owner, docs, _original, sharee, _shared = shared_notes()
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    acted = []
+
+    def edit_and_let_the_sharee_act_meanwhile(index, total, name):
+        if not acted:
+            acted.append(name)
+            edited = edit(owner, "docs/notes.txt", b"one edited")
+            main.redact_file(sharee, action_info(shared_file(owner, edited, sharee, "inbox/notes.txt"), "file"))
+
+    redact_folder(
+        owner, docs, redact=fake_redact, on_progress=edit_and_let_the_sharee_act_meanwhile, max_bytes=NO_LIMIT
+    )
+    edited = owner.files.nodes["docs/notes.txt"]
+    assert owner.files.uploads["docs/notes (redacted).txt"] == fake_redact("one edited").encode()
+    sharee_copy_id = sharee.files.nodes["inbox/notes (redacted).txt"].file_id
+    owner_copy_id = owner.files.nodes["docs/notes (redacted).txt"].file_id
+    [value] = owner.appconfig_ex.values.values()
+    assert json.loads(value) == {"etag": edited.etag_unquoted, "copies": [sharee_copy_id, owner_copy_id]}
+    # Neither user's next action writes anything.
+    main.redact_file(sharee, action_info(sharee.files.nodes["inbox/notes.txt"], "file"))
+    assert list(sharee.files.uploads) == ["inbox/notes (redacted).txt"]
+    owner.files.downloads.clear()
+    report = redact_folder(owner, docs, redact=_never_called, max_bytes=NO_LIMIT)
+    assert owner.files.downloads == []
+    assert [result.detail for result in report.skipped].count("a redacted copy is already up to date") == 1
+
+
+def test_a_copy_is_recorded_with_the_etag_the_file_had_before_its_content_was_read():
+    """The file is looked up under the lock before its content is read.
+
+    An edit in between leaves the record older than the file, so the next run writes a copy; looked up after, a
+    copy of the older content would pass for current.
+    """
+    nc, docs = build_folder_tree([("docs/a.txt", b"one", "text/plain")])
+    download = nc.files.download
+
+    def read_then_edit(node):
+        content = download(node)
+        edit(nc, node.user_path, b"one edited as it was read")
+        return content
+
+    nc.files.download = read_then_edit
+    redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    [value] = nc.appconfig_ex.values.values()
+    assert json.loads(value)["etag"] != nc.files.nodes["docs/a.txt"].etag_unquoted
+    nc.files.download = download
+    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert [result.detail for result in report.redacted] == ["docs/a (redacted 2).txt"]
+
+
 def test_a_single_file_action_decides_on_the_file_as_it_is_under_the_lock(monkeypatch):
     """The node an action started with can be older than its wait for the lock of the file.
 
@@ -1400,6 +1493,35 @@ def test_a_single_file_action_decides_on_the_file_as_it_is_under_the_lock(monkey
         "etag": edited.etag_unquoted,
         "copies": [copy_id],
     }
+
+
+class RecordsFailingFromTheSecondRead(FakeAppConfig):
+    """``nc.appconfig_ex`` whose second ``get_values`` fails, as when Nextcloud stops answering after the run began."""
+
+    def __init__(self):
+        super().__init__()
+        self.reads = 0
+
+    def get_values(self, keys):
+        self.reads += 1
+        if self.reads == 2:
+            self.calls.append(("get_values", list(keys)))
+            raise NextcloudException(503, "Server error")
+        return super().get_values(keys)
+
+
+def test_a_file_whose_record_cannot_be_read_under_the_lock_is_left_to_the_next_run(caplog):
+    """Nothing is written for it, so the next run redacts it once; the other files are not affected."""
+    nc, docs = build_folder_tree([("docs/01.txt", b"one", "text/plain"), ("docs/02.txt", b"two", "text/plain")])
+    nc.appconfig_ex = RecordsFailingFromTheSecondRead()
+    with caplog.at_level(logging.ERROR, logger="batch"):
+        report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert [(result.node.name, result.detail) for result in report.failed] == [("01.txt", "[503] Server error")]
+    assert [result.detail for result in report.redacted] == ["docs/02 (redacted).txt"]
+    assert nc.files.downloads == ["docs/02.txt"]
+    assert "Failed to redact docs/01.txt" in caplog.text
+    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert sorted(nc.files.uploads) == ["docs/01 (redacted).txt", "docs/02 (redacted).txt"] and report.failed == []
 
 
 def test_an_original_moved_next_to_an_older_copy_is_redacted_again():
