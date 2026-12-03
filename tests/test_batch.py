@@ -383,6 +383,27 @@ def test_single_file_action_skips_oversize_file(monkeypatch):
     ]
 
 
+def test_the_file_action_too_skips_a_file_that_grew_past_the_limit_since_it_was_found(monkeypatch):
+    """The action found the file under the limit; the listing under the lock sees it over: nothing is read."""
+    nc = FakeNc()
+    node = nc.files.add_file("grows.txt", b"five!", "text/plain")
+    monkeypatch.setenv(MAX_FILE_BYTES_ENV, "10")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    listing = nc.files.listdir
+
+    def listdir_then_the_file_grows(path):
+        nc.files.add_file("grows.txt", b"five!" + b"x" * 6, "text/plain")
+        return listing(path)
+
+    nc.files.listdir = listdir_then_the_file_grows
+    main.redact_file(nc, action_info(node, "file"))
+    assert nc.files.downloads == [] and nc.files.uploads == {}
+    assert nc.notifications.created == [
+        ("Could not redact grows.txt", "The file is larger than 10 bytes and was skipped.")
+    ]
+
+
 def remember(nc: FakeNc, original: FsNode, *copies: FsNode) -> None:
     """Remember ``copies`` as made from the content ``original`` has now, as the app does when it writes them."""
     record = None
