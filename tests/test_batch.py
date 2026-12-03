@@ -11,14 +11,19 @@ import logging
 import logging.handlers
 import posixpath
 import re
+import socket
 import threading
 import time
+import warnings
 from pathlib import Path
 
+import niquests
 import pytest
-from nc_py_api import NextcloudException
+from nc_py_api import NextcloudApp, NextcloudException
 from nc_py_api.ex_app import LogLvl
 from nc_py_api.files import ActionFileInfo, FsNode
+from niquests.exceptions import ChunkedEncodingError
+
 import batch
 import main
 from batch import (
@@ -153,17 +158,19 @@ class FakeAppConfig:
         self.calls: list[tuple[str, object]] = []
         #: Keys whose reading fails, as it does when Nextcloud cannot be reached.
         self.unreadable: set[str] = set()
+        #: What the reading of an unreadable key raises: a 503, as Nextcloud answers, or an error of the HTTP client.
+        self.read_error: Exception = NextcloudException(503, "Server error")
 
     def get_value(self, key: str, default=None):
         self.calls.append(("get_values", [key]))
         if key in self.unreadable:
-            raise NextcloudException(503, "Server error")
+            raise self.read_error
         return self.values.get(key, default)
 
     def get_values(self, keys: list[str]):
         self.calls.append(("get_values", list(keys)))
         if any(key in self.unreadable for key in keys):
-            raise NextcloudException(503, "Server error")
+            raise self.read_error
         return [FakeRecord(key, self.values[key]) for key in keys if key in self.values]
 
     def set_value(self, key: str, value: str, sensitive=None) -> None:
@@ -380,6 +387,95 @@ def test_files_whose_records_cannot_be_read_are_reported_and_the_run_goes_on():
     assert list(nc.files.uploads) == ["docs/01-good (redacted).txt"]
 
 
+# What the HTTP client of nc_py_api raises when Nextcloud does not answer; nc_py_api converts a read timeout of
+# an OCS request and an error status into a NextcloudException itself.
+THE_ERRORS_OF_THE_CLIENT = [
+    pytest.param(niquests.ConnectionError("connection refused"), id="connection-refused"),
+    pytest.param(niquests.ConnectionError("Remote end closed connection without response"), id="connection-dropped"),
+    pytest.param(ChunkedEncodingError("IncompleteRead(59 bytes read, 500 more expected)"), id="answer-truncated"),
+    pytest.param(niquests.ConnectTimeout("connect timed out"), id="connect-timeout"),
+    pytest.param(niquests.ReadTimeout("read timed out"), id="read-timeout"),
+]
+
+
+def a_folder_with_a_copy() -> tuple[FakeNc, FsNode]:
+    """``docs`` with a file without a copy and one with a copy the app made, as a run finds them."""
+    nc, docs = build_folder_tree(
+        [
+            ("docs/01-good.txt", b"one", "text/plain"),
+            ("docs/02-copy.txt", b"two", "text/plain"),
+            ("docs/02-copy (redacted).txt", b"copy", "text/plain"),
+        ]
+    )
+    remember(nc, nc.files.nodes["docs/02-copy.txt"], nc.files.nodes["docs/02-copy (redacted).txt"])
+    return nc, docs
+
+
+@pytest.mark.parametrize("error", THE_ERRORS_OF_THE_CLIENT)
+def test_a_folder_run_goes_on_when_the_connection_fails_while_the_records_are_read(error, monkeypatch, caplog):
+    """An error of the HTTP client at the records read ends the run no more than an error status does.
+
+    The user gets the summary, and the server log names the read that failed and the files it cost.
+    """
+    nc, docs = a_folder_with_a_copy()
+    nc.appconfig_ex.unreadable.add(batch.RECORD_KEY_PREFIX + str(nc.files.nodes["docs/02-copy.txt"].info.fileid))
+    nc.appconfig_ex.read_error = error
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    with caplog.at_level(logging.WARNING, logger="batch"):
+        main.redact_folder_action(nc, action_info(docs, "dir"))
+    assert nc.notifications.created == [
+        ("Redacted text files in docs", "2 files processed, 1 redacted, 1 failed, 1 skipped.")
+    ]
+    assert list(nc.files.uploads) == ["docs/01-good (redacted).txt"]
+    lines = [record for record in caplog.records if record.name == "batch"]
+    assert [record.getMessage() for record in lines] == [
+        f"Could not read what is remembered about the files of docs/ ({error})",
+        f"Failed to redact docs/02-copy.txt: {error}",
+    ]
+    # An error of the client is not an answer of Nextcloud: the traceback of the read tells a failure of the
+    # environment from a bug in the client or in nc_py_api.
+    assert lines[0].exc_info and not lines[1].exc_info
+
+
+def test_a_bug_in_the_reading_of_the_records_still_ends_the_run(monkeypatch, caplog):
+    """Only what a request raises is taken for a failed read; anything else is a bug and keeps its traceback."""
+    nc, docs = a_folder_with_a_copy()
+    nc.appconfig_ex.unreadable.add(batch.RECORD_KEY_PREFIX + str(nc.files.nodes["docs/02-copy.txt"].info.fileid))
+    nc.appconfig_ex.read_error = AttributeError("bug")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    with pytest.raises(AttributeError), caplog.at_level(logging.WARNING, logger="batch"):
+        redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert nc.files.uploads == {} and caplog.records == []
+    main.redact_folder_action(nc, action_info(docs, "dir"))
+    assert nc.notifications.created == [("Could not redact text files in docs", "An unexpected error occurred.")]
+    assert nc.logs == [(LogLvl.ERROR, "Failed to redact text files in 1000: bug")]
+
+
+def test_the_errors_of_the_http_client_are_what_a_failing_request_raises(monkeypatch):
+    """The errors the run catches are those of the client nc_py_api sends its requests with.
+
+    That client is niquests; a connection that is refused is the cheapest failure to provoke through the real
+    session.
+    """
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    for name, value in {
+        "APP_ID": "text_anonymizer",
+        "APP_VERSION": "0.1.0",
+        "APP_SECRET": "test-secret",
+        "NEXTCLOUD_URL": f"http://127.0.0.1:{port}",
+    }.items():
+        monkeypatch.setenv(name, value)
+    node = FsNode("files/admin/docs/a.txt", fileid=7, file_id="00000007ocinstance", mimetype="text/plain")
+    with pytest.raises(batch.REQUEST_ERRORS) as raised, warnings.catch_warnings():
+        # nc_py_api deprecates its synchronous classes, which the Files actions are written against.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        batch.copy_records(NextcloudApp(), [node])
+    assert isinstance(raised.value, niquests.ConnectionError)
+
+
 def test_batch_summary_notification_counts_and_no_file_names():
     """The notification counts; it does not list files, as a long list would grow with every skipped file."""
     nc, docs = build_folder_tree(
@@ -532,12 +628,43 @@ def test_folder_batch_leaves_out_a_subfolder_whatever_the_error(status_code):
     assert len(report.unreadable_folders) == 1
 
 
-def test_folder_batch_still_fails_when_the_folder_itself_cannot_be_listed():
+@pytest.mark.parametrize("error", THE_ERRORS_OF_THE_CLIENT)
+def test_folder_batch_leaves_out_a_subfolder_whatever_the_client_raises(error, caplog):
+    """A subfolder whose listing fails in the HTTP client is left out, as one that answers an error is.
+
+    A subfolder is listed over WebDAV, where nc_py_api converts no timeout: an error of the client must end the
+    run no more than an error status does.
+    """
+    nc = FakeNc()
+    docs, broken, _fine = unreadable_tree(nc)
+    listdir = nc.files.listdir
+
+    def failing_listdir(path):
+        if (path.user_path if isinstance(path, FsNode) else path).strip("/") == "docs/broken":
+            raise error
+        return listdir(path)
+
+    nc.files.listdir = failing_listdir
+    with caplog.at_level(logging.WARNING, logger="batch"):
+        report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert [result.node.user_path for result in report.redacted] == ["docs/a.txt", "docs/fine/b.txt"]
+    assert report.unreadable_folders == [broken]
+    assert f"Skipped docs/broken/: the folder could not be listed ({error})" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error", [NextcloudException(503, "Server error"), niquests.ConnectionError("connection refused")]
+)
+def test_folder_batch_still_fails_when_the_folder_itself_cannot_be_listed(error):
     """The folder the action was started on is not a subfolder to skip: nothing can be said about it."""
+
+    def failing_listdir(_path):
+        raise error
+
     nc = FakeNc()
     docs, _broken, _fine = unreadable_tree(nc)
-    nc.files.unlistable.add("docs")
-    with pytest.raises(NextcloudException):
+    nc.files.listdir = failing_listdir
+    with pytest.raises(type(error)):
         redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
     assert nc.files.uploads == {}
 
