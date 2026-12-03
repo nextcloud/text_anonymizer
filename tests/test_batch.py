@@ -683,6 +683,54 @@ def edit(nc: FakeNc, user_path: str, content: bytes, last_modified=None) -> FsNo
     return nc.files.add_file(user_path, content, "text/plain", last_modified)
 
 
+def _never_called(text: str) -> str:
+    pytest.fail(f"redact was called with {len(text)} characters")
+
+
+def test_redacted_copies_are_skipped_whatever_their_age():
+    """A redacted copy is never redacted again; the stale one and the current one are told apart in the report."""
+    nc, docs = _copies_tree()
+    report = redact_folder(nc, docs, redact=_never_called, max_bytes=NO_LIMIT)
+    skipped = {result.node.name: result.detail for result in report.skipped}
+    assert skipped == {
+        "a (redacted 2).txt": "a redacted copy is never redacted again",
+        "a (redacted).txt": "a redacted copy is never redacted again",
+        "a.txt": "a redacted copy is already up to date",
+    }
+    assert nc.files.downloads == []
+    assert nc.files.uploads == {}
+
+
+def test_a_file_named_like_a_copy_is_skipped_even_without_an_original():
+    """A file called "report (redacted).txt" from the start is taken for what its name says."""
+    nc, docs = build_folder_tree([("docs/report (redacted).txt", b"named like a copy", "text/plain")])
+    for _run in (1, 2):
+        report = redact_folder(nc, docs, redact=_never_called, max_bytes=NO_LIMIT)
+        assert [(result.node.name, result.status) for result in report.results] == [("report (redacted).txt", "skipped")]
+    assert nc.files.downloads == []
+    assert nc.files.uploads == {}
+
+
+def test_repeated_runs_after_an_edit_add_no_copy():
+    """Edit, run, run again: the third and the fourth run add no copy and read no file."""
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs")
+    nc.files.add_file("docs/a.txt", b"one", "text/plain")
+    for run in (1, 2):
+        if run == 2:
+            edited_at = FakeFiles.UPLOADED_AT + datetime.timedelta(seconds=30)
+            nc.files.add_file("docs/a.txt", b"one edited", "text/plain", last_modified=edited_at)
+        redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    after_the_edit = sorted(nc.files.uploads)
+    assert after_the_edit == ["docs/a (redacted 2).txt", "docs/a (redacted).txt"]
+    for _run in (3, 4):
+        nc.files.downloads.clear()
+        report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+        assert nc.files.downloads == []
+        assert sorted(nc.files.uploads) == after_the_edit
+        assert [result.node.name for result in report.skipped] == ["a (redacted 2).txt", "a (redacted).txt", "a.txt"]
+
+
 def test_single_file_action_on_a_copy_says_that_it_is_one_and_writes_nothing(monkeypatch):
     """A redacted copy is never redacted again, whatever its age; the user is told that the file is one."""
     nc, _docs = _copies_tree()
