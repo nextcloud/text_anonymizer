@@ -26,6 +26,7 @@ from nc_py_api.ex_app import (
     anc_app,
     run_app,
     set_handlers,
+    setup_nextcloud_logging,
 )
 from nc_py_api.ex_app.providers.task_processing import (
     ShapeDescriptor,
@@ -39,8 +40,20 @@ from nc_py_api.files import ActionFileInfo, ActionFileInfoEx, FsNode
 LOGGER = logging.getLogger(__name__)
 
 
+def configure_logging() -> None:
+    """Route application and library logs to nextcloud.log.
+
+    The handler is attached to the root logger, so module loggers such as the batch progress
+    logger propagate into it; the root level is lowered to INFO for the same reason, as it
+    defaults to WARNING and would drop the per-file progress lines.
+    """
+    setup_nextcloud_logging()
+    logging.getLogger().setLevel(logging.INFO)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    configure_logging()
     set_handlers(app, enabled_handler, trigger_handler=trigger_handler)
     if NextcloudApp().enabled_state:
         APP_ENABLED.set()
