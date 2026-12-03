@@ -6,6 +6,8 @@
 import dataclasses
 import datetime
 import json
+import logging
+import logging.handlers
 import posixpath
 import re
 from pathlib import Path
@@ -242,9 +244,12 @@ def action_info(node: FsNode, file_type: str) -> ActionFileInfo:
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
+        (None, DEFAULT_MAX_FILE_BYTES),
         ("", DEFAULT_MAX_FILE_BYTES),
         (" ", DEFAULT_MAX_FILE_BYTES),
         ("0", DEFAULT_MAX_FILE_BYTES),
+        ("-5", DEFAULT_MAX_FILE_BYTES),
+        ("not-a-number", DEFAULT_MAX_FILE_BYTES),
         (" 2048 ", 2048),
         ("+2048", 2048),
         ("2048.5", DEFAULT_MAX_FILE_BYTES),
@@ -252,9 +257,24 @@ def action_info(node: FsNode, file_type: str) -> ActionFileInfo:
     ],
 )
 def test_max_file_bytes_reads_the_variable_as_an_integer(monkeypatch, raw, expected):
-    """Surrounding spaces and a sign are read as int() reads them; a fraction or a hexadecimal value is not a size."""
-    monkeypatch.setenv("TEXT_ANONYMIZER_MAX_FILE_BYTES", raw)
+    """Surrounding spaces and a sign are read as int() reads them; a fraction or a hexadecimal value is not a size.
+
+    An unset or invalid variable gives the default.
+    """
+    if raw is None:
+        monkeypatch.delenv("TEXT_ANONYMIZER_MAX_FILE_BYTES", raising=False)
+    else:
+        monkeypatch.setenv("TEXT_ANONYMIZER_MAX_FILE_BYTES", raw)
     assert max_file_bytes() == expected
+
+
+def test_an_invalid_size_limit_is_warned_about_once(monkeypatch, caplog):
+    """The setting is read once per process: the warning comes with the first action that needs it, not with each."""
+    monkeypatch.setenv(MAX_FILE_BYTES_ENV, "not-a-number")
+    with caplog.at_level(logging.WARNING, logger="batch"):
+        limits = [max_file_bytes() for _ in range(3)]
+    assert limits == [DEFAULT_MAX_FILE_BYTES] * 3 == [10 * 1024 * 1024] * 3
+    assert len(caplog.records) == 1
 
 
 def test_setting_description_names_the_default_of_the_code():
