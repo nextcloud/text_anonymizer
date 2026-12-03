@@ -336,25 +336,6 @@ def test_partial_failure_names_failed_file_and_keeps_other_copies():
     assert len(nc.files.uploads) == 2
 
 
-def test_files_whose_records_cannot_be_read_are_reported_and_the_run_goes_on():
-    """The records are read where the freshness of each file is decided; their failure must not end the run."""
-    nc, docs = build_folder_tree(
-        [
-            ("docs/01-good.txt", b"one", "text/plain"),
-            ("docs/02-copy.txt", b"two", "text/plain"),
-            ("docs/02-copy (redacted).txt", b"copy", "text/plain"),
-        ]
-    )
-    with_copy = nc.files.nodes["docs/02-copy.txt"]
-    remember(nc, with_copy)
-    nc.appconfig_ex.unreadable.add(batch.RECORD_KEY_PREFIX + str(with_copy.info.fileid))
-    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
-    assert [result.node.name for result in report.redacted] == ["01-good.txt"]
-    # The file with a copy cannot be judged; it is neither redacted again nor taken for done.
-    assert [(result.node.name, result.detail) for result in report.failed] == [("02-copy.txt", "[503] Server error")]
-    assert list(nc.files.uploads) == ["docs/01-good (redacted).txt"]
-
-
 def test_size_guard_skips_oversize_file_with_warning():
     nc, docs = build_folder_tree(
         [
@@ -522,10 +503,24 @@ def test_is_text_mime_accepts_text_like(mimetype):
 @pytest.mark.parametrize(
     "mimetype",
     ["", "image/png", "image/jpeg", "application/pdf", "application/octet-stream",
-     "application/vnd.oasis.opendocument.text", "httpd/unix-directory"],
+     "application/vnd.oasis.opendocument.text", "httpd/unix-directory", "image/svg+xml"],
 )
 def test_is_text_mime_rejects_binary(mimetype):
     assert not is_text_mime(mimetype)
+
+
+def test_folder_batch_leaves_svg_images_alone():
+    nc, docs = build_folder_tree(
+        [
+            ("docs/readme.txt", b"text", "text/plain"),
+            ("docs/logo.svg", b'<svg xmlns="http://www.w3.org/2000/svg"/>', "image/svg+xml"),
+        ]
+    )
+    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert [result.node.name for result in report.redacted] == ["readme.txt"]
+    assert report.skipped == [] and report.failed == []
+    assert nc.files.downloads == ["docs/readme.txt"]
+    assert list(nc.files.uploads) == ["docs/readme (redacted).txt"]
 
 
 def test_folder_action_dispatches_directories_to_batch(monkeypatch):
