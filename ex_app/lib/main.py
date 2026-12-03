@@ -124,8 +124,10 @@ async def lifespan(app: FastAPI):
     yield
     SHUTDOWN.set()
     TRIGGER.set()
-    await worker
-    flush_logs(log_sender)
+    try:
+        await worker
+    finally:
+        flush_logs(log_sender)
 
 
 APP = FastAPI(lifespan=lifespan)
