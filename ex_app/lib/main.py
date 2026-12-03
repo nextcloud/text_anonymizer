@@ -50,8 +50,8 @@ LOG_QUEUE_SIZE = 200
 # How long the shutdown waits for lines that are not sent yet.
 LOG_FLUSH_SECONDS = 2.0
 # The level Nextcloud logs at, indexed by the loglevel AppAPI publishes in its capabilities: 0 debug, 1 info,
-# 2 warning, 3 error.
-LOG_LEVELS = (logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR)
+# 2 warning, 3 error, 4 fatal.
+LOG_LEVELS = (logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR, logging.CRITICAL)
 
 
 class _LogQueueHandler(logging.handlers.QueueHandler):
