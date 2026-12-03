@@ -438,6 +438,26 @@ def test_a_folder_run_goes_on_when_the_connection_fails_while_the_records_are_re
     assert lines[0].exc_info and not lines[1].exc_info
 
 
+def test_the_fallback_counts_the_redacted_copies_as_skipped(monkeypatch):
+    """Without the records a redacted copy is skipped and counted, also one that is the original of a copy."""
+    nc, docs = build_folder_tree(
+        [
+            ("docs/01-good.txt", b"one", "text/plain"),
+            ("docs/02-copy.txt", b"two", "text/plain"),
+            ("docs/02-copy (redacted).txt", b"copy", "text/plain"),
+            ("docs/02-copy (redacted) (redacted).txt", b"copy of a copy", "text/plain"),
+        ]
+    )
+    nc.appconfig_ex.unreadable.add(batch.RECORD_KEY_PREFIX + str(nc.files.nodes["docs/02-copy.txt"].info.fileid))
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    main.redact_folder_action(nc, action_info(docs, "dir"))
+    assert nc.notifications.created == [
+        ("Redacted text files in docs", "2 files processed, 1 redacted, 1 failed, 2 skipped.")
+    ]
+    assert list(nc.files.uploads) == ["docs/01-good (redacted).txt"]
+
+
 def test_a_bug_in_the_reading_of_the_records_still_ends_the_run(monkeypatch, caplog):
     """Only what a request raises is taken for a failed read; anything else is a bug and keeps its traceback."""
     nc, docs = a_folder_with_a_copy()
