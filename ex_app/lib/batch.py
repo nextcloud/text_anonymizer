@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Redacted copies of text files: the size limit and the name of the copy."""
+"""Redacted copies of text files: the size limit, the name of the copy and what is remembered about a copy."""
 
 import logging
 import os
@@ -19,6 +19,11 @@ DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MiB
 MAX_FILE_BYTES_ENV = "TEXT_ANONYMIZER_MAX_FILE_BYTES"
 
 REDACTED_SUFFIX_RE = re.compile(r" \(redacted(?: \d+)?\)$")
+
+# Every redacted copy remembers the etag its original had when the copy was made, in the key/value store of the
+# ExApp in Nextcloud (``nc.appconfig_ex``): one record per original, under ``RECORD_KEY_PREFIX`` and its file id.
+RECORD_KEY_PREFIX = "redacted_copy_etag/"
+RECORDS_PER_REQUEST = 200
 
 RedactFn = Callable[[str], str]
 
@@ -112,16 +117,31 @@ def redacted_copies_by_original(nodes: Iterable[FsNode]) -> dict[str, list[FsNod
     return copies
 
 
+def recorded_etags(nc: NextcloudApp, file_ids: Iterable[int]) -> dict[int, str]:
+    """The etags remembered for the originals ``file_ids``, by file id; an original without a record is left out."""
+    keys = [RECORD_KEY_PREFIX + str(file_id) for file_id in file_ids]
+    recorded: dict[int, str] = {}
+    for start in range(0, len(keys), RECORDS_PER_REQUEST):
+        for record in nc.appconfig_ex.get_values(keys[start : start + RECORDS_PER_REQUEST]):
+            recorded[int(record.key[len(RECORD_KEY_PREFIX) :])] = record.value
+    return recorded
+
+
 def redacted_copy_is_fresh(nc: NextcloudApp, node: FsNode) -> bool:
     """Whether ``node`` is already redacted and up to date, so an action on it is a no-op.
 
-    A redacted copy is never redacted again, whatever its age. A regular file is fresh when one of its
-    redacted copies is newer than the file itself.
+    A redacted copy is never redacted again, whatever its age. A regular file is fresh when a redacted copy of
+    it exists and the etag remembered for it is the etag it has now, i.e. when a copy was made from the content
+    the file still has. The modification time cannot tell that: a restored version or a file that a sync client
+    uploaded with its old local timestamp changes the content and leaves the file no newer than its copy.
     """
     if is_redacted_copy(node.user_path):
         return True
     copies = redacted_copies_by_original(nc.files.listdir(posixpath.dirname(node.user_path)))
-    return any(copy.info.last_modified > node.info.last_modified for copy in copies.get(node.user_path, []))
+    if not copies.get(node.user_path):
+        return False
+    recorded = recorded_etags(nc, [node.info.fileid])
+    return bool(node.etag_unquoted) and recorded.get(node.info.fileid) == node.etag_unquoted
 
 
 def redact_file_copy(nc: NextcloudApp, node: FsNode, redact: RedactFn) -> str | None:
@@ -134,4 +154,5 @@ def redact_file_copy(nc: NextcloudApp, node: FsNode, redact: RedactFn) -> str | 
     text = nc.files.download(node).decode("utf-8")
     copy_path = redacted_copy_path(nc, node.user_path)
     nc.files.upload(copy_path, redact(text))
+    nc.appconfig_ex.set_value(RECORD_KEY_PREFIX + str(node.info.fileid), node.etag_unquoted)
     return copy_path

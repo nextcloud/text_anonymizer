@@ -3,6 +3,7 @@
 
 """Tests of the file module and of the "Redact text" action that uses it."""
 
+import dataclasses
 import datetime
 import posixpath
 import re
@@ -44,6 +45,7 @@ class FakeFiles:
         self.uploads: dict[str, bytes] = {}
         self.downloads: list[str] = []
         self._next_id = 1000
+        self._next_etag = 0
 
     def add_dir(self, user_path: str) -> FsNode:
         dir_path = user_path.rstrip("/") + "/"
@@ -52,7 +54,9 @@ class FakeFiles:
         self.nodes[dir_path] = node
         return node
 
-    def add_file(self, user_path: str, content: bytes, mimetype: str, last_modified=None) -> FsNode:
+    def add_file(self, user_path: str, content: bytes, mimetype: str, last_modified=None, etag=None) -> FsNode:
+        """Add a file; every node gets its own etag, as a storage gives a new one to every write."""
+        self._next_etag += 1
         node = FsNode(
             f"files/admin/{user_path}",
             fileid=self._next_id,
@@ -60,6 +64,7 @@ class FakeFiles:
             size=len(content),
             content_length=len(content),
             last_modified=last_modified or self.ADDED_AT,
+            etag=etag or f'"e{self._next_etag}"',
         )
         self._next_id += 1
         self.nodes[user_path] = node
@@ -93,6 +98,40 @@ class FakeFiles:
         # Each upload is a minute later than the previous one, as on a real storage.
         uploaded_at = self.UPLOADED_AT + datetime.timedelta(minutes=len(self.uploads) - 1)
         return self.add_file(path, data, "text/plain", last_modified=uploaded_at)
+
+
+@dataclasses.dataclass
+class FakeRecord:
+    """What ``get_values`` returns for a found key, with the two attributes the app reads."""
+    key: str
+    value: str
+
+
+class FakeAppConfig:
+    """In-memory ``nc.appconfig_ex`` double: the key/value store of the ExApp in Nextcloud's database."""
+
+    def __init__(self):
+        self.values: dict[str, str] = {}
+        #: Every call, as ``(method, what)``; a test counts the requests with it.
+        self.calls: list[tuple[str, object]] = []
+        #: Keys whose reading fails, as it does when Nextcloud cannot be reached.
+        self.unreadable: set[str] = set()
+
+    def get_value(self, key: str, default=None):
+        self.calls.append(("get_values", [key]))
+        if key in self.unreadable:
+            raise NextcloudException(503, "Server error")
+        return self.values.get(key, default)
+
+    def get_values(self, keys: list[str]):
+        self.calls.append(("get_values", list(keys)))
+        if any(key in self.unreadable for key in keys):
+            raise NextcloudException(503, "Server error")
+        return [FakeRecord(key, self.values[key]) for key in keys if key in self.values]
+
+    def set_value(self, key: str, value: str, sensitive=None) -> None:
+        self.calls.append(("set_value", key))
+        self.values[key] = value
 
 
 class FakeNotifications:
@@ -150,6 +189,7 @@ class FakeNc:
         self.notifications = FakeNotifications()
         self.ui = FakeUI()
         self.providers = FakeProviders()
+        self.appconfig_ex = FakeAppConfig()
         self.logs: list[tuple[int, str]] = []
         self.user_id = ""
 
@@ -310,8 +350,13 @@ def test_single_file_action_skips_oversize_file(monkeypatch):
     ]
 
 
+def remember(nc: FakeNc, node: FsNode) -> None:
+    """Remember for ``node`` the etag it has now, as the redaction of a copy of it does."""
+    nc.appconfig_ex.values[batch.RECORD_KEY_PREFIX + str(node.info.fileid)] = node.etag_unquoted
+
+
 def _copies_tree():
-    """A file edited after its first redaction, a second redaction newer than the edit, and the stale first copy."""
+    """A file with two redacted copies: the first of an older content, the second of the content it has now."""
     stale_at = FakeFiles.UPLOADED_AT
     edited_at = stale_at + datetime.timedelta(minutes=1)
     current_at = stale_at + datetime.timedelta(minutes=2)
@@ -322,7 +367,34 @@ def _copies_tree():
             ("docs/a (redacted 2).txt", b"current copy", "text/plain", current_at),
         ]
     )
+    remember(nc, nc.files.nodes["docs/a.txt"])
     return nc, docs
+
+
+def test_single_file_action_is_a_no_op_while_a_copy_is_of_the_current_content(monkeypatch):
+    nc, _docs = _copies_tree()
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    main.redact_file(nc, action_info(nc.files.nodes["docs/a.txt"], "file"))
+    assert nc.files.uploads == {}
+    assert nc.notifications.created == [("A redacted copy of a.txt is already up to date", "")]
+
+
+def _redacted_once() -> tuple[FakeNc, FsNode, FsNode]:
+    """A folder with one file and the redacted copy a first action wrote for it."""
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs")
+    original = nc.files.add_file("docs/a.txt", b"call John at 555-0100", "text/plain")
+    batch.redact_file_copy(nc, original, fake_redact)
+    assert list(nc.files.uploads) == ["docs/a (redacted).txt"]
+    nc.files.downloads.clear()
+    return nc, docs, original
+
+def test_single_file_action_redacts_again_after_a_restored_version(monkeypatch):
+    nc, _docs, _original = _redacted_once()
+    nc.files.add_file("docs/a.txt", b"call Jane at 555-0200", "text/plain", last_modified=FakeFiles.ADDED_AT - datetime.timedelta(days=1))
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    main.redact_file(nc, action_info(nc.files.nodes["docs/a.txt"], "file"))
+    assert sorted(nc.files.uploads) == ["docs/a (redacted 2).txt", "docs/a (redacted).txt"]
 
 
 def test_single_file_action_is_a_no_op_when_the_copy_is_fresh(monkeypatch):
