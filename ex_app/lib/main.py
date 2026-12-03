@@ -325,23 +325,31 @@ def pseudonymize_node(nc: NextcloudApp, node: FsNode) -> tuple[str, str]:
     return copy_path, mapping_path
 
 
+def notify(nc: NextcloudApp, subject: str, message: str = "") -> None:
+    """Notify the user; a notification that fails is logged, as it must not stop the files still to be processed."""
+    try:
+        nc.notifications.create(subject, message)
+    except Exception as e:
+        LOGGER.warning("Could not notify the user, %s: %s", subject, e)
+
+
 def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
     """Write a redacted copy of the file next to the original and notify the user of the outcome."""
     failure = f"Could not redact {file_info.name}"
     try:
         node = nc.files.by_id(file_info.fileId)
         if node is None or node.is_dir:
-            nc.notifications.create(failure, "The file could not be found.")
+            notify(nc, failure, "The file could not be found.")
             return
         copy_path = redact_node(nc, node)
     except UnicodeDecodeError:
-        nc.notifications.create(failure, "The file is not a UTF-8 encoded text file.")
+        notify(nc, failure, "The file is not a UTF-8 encoded text file.")
         return
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to redact file {file_info.fileId}: {e}")
-        nc.notifications.create(failure, "An unexpected error occurred.")
+        notify(nc, failure, "An unexpected error occurred.")
         return
-    nc.notifications.create(f"Redacted copy of {node.name} saved as {posixpath.basename(copy_path)}")
+    notify(nc, f"Redacted copy of {node.name} saved as {posixpath.basename(copy_path)}")
 
 
 def pseudonymize_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
@@ -350,17 +358,18 @@ def pseudonymize_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
     try:
         node = nc.files.by_id(file_info.fileId)
         if node is None or node.is_dir:
-            nc.notifications.create(failure, "The file could not be found.")
+            notify(nc, failure, "The file could not be found.")
             return
         copy_path, mapping_path = pseudonymize_node(nc, node)
     except UnicodeDecodeError:
-        nc.notifications.create(failure, "The file is not a UTF-8 encoded text file.")
+        notify(nc, failure, "The file is not a UTF-8 encoded text file.")
         return
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to pseudonymize file {file_info.fileId}: {e}")
-        nc.notifications.create(failure, "An unexpected error occurred.")
+        notify(nc, failure, "An unexpected error occurred.")
         return
-    nc.notifications.create(
+    notify(
+        nc,
         f"Pseudonymized copy of {node.name} saved as {posixpath.basename(copy_path)}",
         f"The original values are in {posixpath.basename(mapping_path)}. Do not share it with the copy.",
     )

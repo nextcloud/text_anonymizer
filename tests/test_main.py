@@ -272,7 +272,7 @@ def test_redact_file_uploads_redacted_copy(monkeypatch):
 
     nc.files.by_id.assert_called_once_with(42)
     nc.files.upload.assert_called_once_with("/dir/notes (redacted).txt", "Hi <PERSON>")
-    nc.notifications.create.assert_called_once_with("Redacted copy of notes.txt saved as notes (redacted).txt")
+    nc.notifications.create.assert_called_once_with("Redacted copy of notes.txt saved as notes (redacted).txt", "")
 
 
 @pytest.mark.parametrize("is_dir", [None, True])
@@ -386,6 +386,30 @@ def test_redact_file_runs_twice_on_one_file_write_a_copy_each(monkeypatch):
 
     assert sorted(nc.store) == ["/notes (redacted 2).txt", "/notes (redacted).txt", "/notes.txt"]
     assert len(uploaded_while_one_wrote) == 1
+
+
+@pytest.mark.parametrize("handler", [main.redact_file, main.pseudonymize_file])
+@pytest.mark.parametrize("outcome", ["saved", "missing", "not utf-8", "unexpected error"])
+def test_process_files_goes_on_when_a_notification_fails(monkeypatch, caplog, handler, outcome):
+    nc = make_nc()
+    nc.notifications.create.side_effect = NextcloudException(412, "Missing capability")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    monkeypatch.setattr(main, "redact_text", lambda text: text)
+    monkeypatch.setattr(main, "pseudonymize_text", lambda text: (text, {}))
+    node = nc.files.by_id.return_value
+    node.is_dir = outcome == "missing"
+    node.name = "notes.txt"
+    node.user_path = "/notes.txt"
+    nc.files.download.return_value = b"\xff\xfe\x00" if outcome == "not utf-8" else b"Hi John"
+    if outcome == "unexpected error":
+        nc.files.by_id.side_effect = RuntimeError("boom")
+
+    with caplog.at_level(logging.WARNING):
+        main.process_files("admin", [make_file_info(1), make_file_info(2)], handler)
+
+    assert nc.files.by_id.call_count == 2
+    assert nc.notifications.create.call_count == 2
+    assert "Could not notify" in caplog.text
 
 
 def test_enabled_handler_registers_features(events):
