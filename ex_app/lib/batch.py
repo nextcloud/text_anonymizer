@@ -64,6 +64,14 @@ def oversize_detail(size: int, max_bytes: int | None = None) -> str | None:
     return None
 
 
+class OversizeFileError(Exception):
+    """A file over the size limit when its content would be read; ``reason`` names the limit."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
 def path_exists(nc: NextcloudApp, user_path: str) -> bool:
     try:
         nc.files.by_path(user_path)
@@ -175,14 +183,25 @@ def redacted_copy_is_fresh(node: FsNode, copies: dict[str, list[FsNode]], record
     return any(copy.file_id in record.copy_ids for copy in copies.get(node.user_path, []))
 
 
-def redact_file_copy(nc: NextcloudApp, node: FsNode, redact: RedactFn) -> str | None:
+def redact_file_copy(
+    nc: NextcloudApp,
+    node: FsNode,
+    redact: RedactFn,
+    max_bytes: int | None = None,
+) -> str | None:
     """Write a redacted copy of ``node`` next to the original and return the copy's path.
 
     Returns ``None`` when a copy is up to date by then. Everything that decides is read before the file is
     downloaded, as another action on the file may have happened since ``node`` was found: the record as it is
     now, which the new copy is added to, and the file itself, so that the record carries the etag of the content
     that is copied. The folder is listed to find the copies of the file, and the file is taken from that listing.
+
+    Raises ``OversizeFileError`` when the file is over ``max_bytes`` (the configured limit by default), as it was
+    given or as it is found in the listing: nothing is read then.
     """
+    reason = oversize_detail(node.info.size, max_bytes)
+    if reason is not None:
+        raise OversizeFileError(reason)
     record = copy_records(nc, [node]).get(node.info.fileid)
     nodes = nc.files.listdir(posixpath.dirname(node.user_path))
     copies = redacted_copies_by_original(nodes)
@@ -193,6 +212,9 @@ def redact_file_copy(nc: NextcloudApp, node: FsNode, redact: RedactFn) -> str | 
     # The file is looked up before its content is read: a change in between leaves the record older than the
     # file, so the next action writes one more copy; looked up after, a copy of the older content would be
     # taken for current.
+    reason = oversize_detail(node.info.size, max_bytes)
+    if reason is not None:
+        raise OversizeFileError(reason)
     text = nc.files.download(node).decode("utf-8")
     copy = nc.files.upload(copy_path, redact(text))
     try:
