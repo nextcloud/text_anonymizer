@@ -264,6 +264,12 @@ class BatchReport:
         return bool(self.results or self.unreadable_folders)
 
 
+def oversize_result(node: FsNode, reason: str) -> FileResult:
+    """The result for a file over the limit, and the warning in the log that names it."""
+    LOGGER.warning("Skipped %s: %s", node.user_path, reason)
+    return FileResult(node, STATUS_SKIPPED, reason)
+
+
 def collect_text_files(
     nc: NextcloudApp, folder: FsNode, max_bytes: int
 ) -> tuple[list[FsNode], list[FileResult], dict[str, list[FsNode]], list[FsNode]]:
@@ -298,8 +304,7 @@ def collect_text_files(
                 if reason is None:
                     files.append(node)
                 else:
-                    oversize.append(FileResult(node, STATUS_SKIPPED, reason))
-                    LOGGER.warning("Skipped %s: %s", node.user_path, reason)
+                    oversize.append(oversize_result(node, reason))
     files.sort(key=lambda node: node.user_path)
     oversize.sort(key=lambda result: result.node.user_path)
     return files, oversize, copies, unreadable
@@ -409,7 +414,8 @@ def redact_folder(
     before the failure keep their copies. A subfolder that cannot be listed is recorded too and its files are
     left out. A redacted copy is skipped whatever its age, and a file is skipped too when a redacted copy of it was
     made from the content it still has, i.e. while the etag remembered for the file is the one it has now, so a
-    repeated action on an unchanged folder is a no-op. ``on_progress`` is called with ``(index, total, filename)``
+    repeated action on an unchanged folder is a no-op. A file over ``max_bytes`` is skipped and reported, at the
+    listing or, in case it grew since, when it is read. ``on_progress`` is called with ``(index, total, filename)``
     before each file is processed.
     """
     if redact is None:
@@ -444,7 +450,9 @@ def redact_folder(
             if redacted_copy_is_fresh(node, copies, records.get(node.info.fileid)):
                 report.results.append(FileResult(node, STATUS_SKIPPED, "a redacted copy is already up to date"))
                 continue
-            detail = redact_file_copy(nc, node, redact, copies)
+            detail = redact_file_copy(nc, node, redact, copies, limit)
+        except OversizeFileError as e:
+            report.results.append(oversize_result(node, e.reason))
         except UnicodeDecodeError:
             report.results.append(FileResult(node, STATUS_FAILED, "not a UTF-8 encoded text file"))
         except Exception as e:
