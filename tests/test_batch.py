@@ -444,3 +444,11 @@ def test_single_file_action_is_a_no_op_when_the_copy_is_fresh(monkeypatch):
     assert nc.files.downloads == ["notes.txt"]
     assert list(nc.files.uploads) == ["notes (redacted).txt"]
     assert nc.notifications.created[-1] == ("A redacted copy of notes.txt is already up to date", "")
+
+
+class UnwritableRecords(FakeAppConfig):
+    """``nc.appconfig_ex`` whose every write fails, as when Nextcloud cannot be reached for that one request."""
+
+    def set_value(self, key, value, sensitive=None) -> None:
+        self.calls.append(("set_value", key))
+        raise NextcloudException(503, "Server error")
