@@ -30,6 +30,10 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
   copy next to the original, e.g. `notes (redacted).txt` (then `notes (redacted 2).txt`, and so on), and leaves the
   original file unchanged. A notification tells the user when the copy is ready or why it failed. Files are read and
   written as the user who started the action, so Nextcloud's usual file permissions apply.
+- **"Pseudonymize text" action in Files.** It saves a pseudonymized copy next to the original, e.g.
+  `notes (pseudonymized).txt`, together with the mapping from its placeholders to the original values in a JSON file
+  beside it, `notes (pseudonymized).mapping.json`. The mapping holds the original values, so keep it as private as
+  the original and do not share it with the copy.
 - **Detects Presidio's built-in entity types**, such as names, email addresses, phone numbers, locations, dates,
   credit card numbers, IBANs, IP addresses, URLs and several country-specific ID numbers. See Presidio's
   [list of supported entities](https://presidio.dataprivacystack.org/supported_entities/).
@@ -55,7 +59,7 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
 - **Detection output and the reversible mapping contain the sensitive values.** The "Detect sensitive text" task
   returns the values it found, and the reversible mode of the redact task returns the mapping from its placeholders to
   the original values, so both need the same care as the input.
-- **Only plain text files.** The Files action is offered only for `text/*` files and only works with UTF-8 encoded
+- **Only plain text files.** The Files actions are offered only for `text/*` files and only work with UTF-8 encoded
   content. Documents such as ODT, DOCX or PDF are not supported.
 - **One task at a time.** Tasks are processed one after another, on the CPU only. The first task after the app starts
   takes several seconds longer while the spaCy model loads.

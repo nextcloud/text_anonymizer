@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""ExApp server providing TaskProcessing tasks and a Files action for detecting and redacting PII."""
+"""ExApp server providing TaskProcessing tasks and Files actions for detecting, redacting and pseudonymizing PII."""
 
 import asyncio
 import json
@@ -10,6 +10,7 @@ import os
 import posixpath
 import re
 import threading
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
@@ -33,7 +34,7 @@ from nc_py_api.ex_app.providers.task_processing import (
     TaskProcessingProvider,
     TaskType,
 )
-from nc_py_api.files import ActionFileInfo, ActionFileInfoEx
+from nc_py_api.files import ActionFileInfo, ActionFileInfoEx, FsNode
 
 LOGGER = logging.getLogger(__name__)
 
@@ -220,13 +221,24 @@ async def process_tasks() -> None:
 
 
 REDACT_FILE_ACTION_NAME = "redact_pii_file"
+PSEUDONYMIZE_FILE_ACTION_NAME = "pseudonymize_pii_file"
 REDACT_FILE_ACTION_HANDLER = "/redact_file"
-# AppAPI matches by substring, so "text/" matches all text/* types but not e.g. ODT documents.
-REDACT_FILE_ACTION_MIME = "text/"
+PSEUDONYMIZE_FILE_ACTION_HANDLER = "/pseudonymize_file"
+# AppAPI matches by substring, so "text/" matches all text/* types but not e.g. ODT documents or JSON files.
+TEXT_FILE_ACTION_MIME = "text/"
 # AppAPI passes an unset default action to the Files app as `null`, which the Files app treats as a default action.
 # Ordering after the built-in "Download" action (30) keeps any real default action, e.g. "View", ahead of this one.
 REDACT_FILE_ACTION_ORDER = 31
-REDACTED_SUFFIX_RE = re.compile(r" \(redacted(?: \d+)?\)$")
+# The actions of a text file's menu: ``(name, label, route, order)``.
+FILES_ACTIONS = [
+    (REDACT_FILE_ACTION_NAME, "Redact text", REDACT_FILE_ACTION_HANDLER, REDACT_FILE_ACTION_ORDER),
+    (
+        PSEUDONYMIZE_FILE_ACTION_NAME,
+        "Pseudonymize text",
+        PSEUDONYMIZE_FILE_ACTION_HANDLER,
+        REDACT_FILE_ACTION_ORDER + 1,
+    ),
+]
 
 
 def path_exists(nc: NextcloudApp, user_path: str) -> bool:
@@ -240,47 +252,118 @@ def path_exists(nc: NextcloudApp, user_path: str) -> bool:
     return True
 
 
-def redacted_copy_path(nc: NextcloudApp, user_path: str) -> str:
-    """Return a free path next to ``user_path`` for the redacted copy, e.g. ``notes (redacted).txt``.
+def copy_paths(nc: NextcloudApp, user_path: str, kind: str, companions: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """Return free paths next to ``user_path`` for its ``kind`` copy and for the ``companions`` written beside it.
 
-    Redacting an existing copy such as ``notes (redacted).txt`` yields ``notes (redacted 2).txt``.
+    The copy is e.g. ``notes (redacted).txt`` or ``notes (pseudonymized).txt``; copying an existing copy such as
+    ``notes (redacted).txt`` yields ``notes (redacted 2).txt``. Each companion extends the copy's stem in place of
+    its extension, e.g. ``.mapping.json`` names ``notes (pseudonymized).mapping.json``. The number is the first
+    that leaves the copy and every companion free.
     """
     directory, name = posixpath.split(user_path)
     stem, ext = posixpath.splitext(name)
-    stem = REDACTED_SUFFIX_RE.sub("", stem)
-    candidate = posixpath.join(directory, f"{stem} (redacted){ext}")
-    counter = 2
-    while path_exists(nc, candidate):
-        candidate = posixpath.join(directory, f"{stem} (redacted {counter}){ext}")
-        counter += 1
-    return candidate
+    stem = re.sub(rf" \({re.escape(kind)}(?: \d+)?\)$", "", stem)
+    number = 1
+    while True:
+        copy_stem = f"{stem} ({kind})" if number == 1 else f"{stem} ({kind} {number})"
+        paths = tuple(posixpath.join(directory, copy_stem + suffix) for suffix in (ext, *companions))
+        if not any(path_exists(nc, path) for path in paths):
+            return paths
+        number += 1
+
+
+def redacted_copy_path(nc: NextcloudApp, user_path: str) -> str:
+    """Return a free path next to ``user_path`` for the redacted copy, e.g. ``notes (redacted).txt``."""
+    return copy_paths(nc, user_path, "redacted")[0]
+
+
+def pseudonymized_copy_paths(nc: NextcloudApp, user_path: str) -> tuple[str, str]:
+    """Return free paths for the pseudonymized copy, e.g. ``notes (pseudonymized).txt``, and for its mapping."""
+    return copy_paths(nc, user_path, "pseudonymized", (".mapping.json",))
+
+
+def redact_node(nc: NextcloudApp, node: FsNode) -> str:
+    """Write a redacted copy of the text file ``node`` next to it and return the copy's path.
+
+    Raises ``UnicodeDecodeError`` when ``node`` is not UTF-8 encoded text.
+    """
+    text = nc.files.download(node).decode("utf-8")
+    copy_path = redacted_copy_path(nc, node.user_path)
+    nc.files.upload(copy_path, redact_text(text))
+    return copy_path
+
+
+def pseudonymize_node(nc: NextcloudApp, node: FsNode) -> tuple[str, str]:
+    """Write a pseudonymized copy of the text file ``node`` and the mapping beside it; return both paths.
+
+    Raises ``UnicodeDecodeError`` when ``node`` is not UTF-8 encoded text. When the mapping cannot be written,
+    the copy is removed again, as it is of no use without its mapping; a retry then writes the pair under the
+    same names.
+    """
+    text = nc.files.download(node).decode("utf-8")
+    copy_path, mapping_path = pseudonymized_copy_paths(nc, node.user_path)
+    pseudonymized, mapping = pseudonymize_text(text)
+    nc.files.upload(copy_path, pseudonymized)
+    try:
+        nc.files.upload(mapping_path, json.dumps(mapping, ensure_ascii=False, indent=2))
+    except Exception:
+        try:
+            nc.files.delete(copy_path)
+        except Exception:
+            LOGGER.warning("Could not remove the pseudonymized copy %s after its mapping failed", copy_path)
+        raise
+    return copy_path, mapping_path
 
 
 def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
     """Write a redacted copy of the file next to the original and notify the user of the outcome."""
+    failure = f"Could not redact {file_info.name}"
     try:
         node = nc.files.by_id(file_info.fileId)
         if node is None or node.is_dir:
-            nc.notifications.create(f"Could not redact {file_info.name}", "The file could not be found.")
+            nc.notifications.create(failure, "The file could not be found.")
             return
-        try:
-            text = nc.files.download(node).decode("utf-8")
-        except UnicodeDecodeError:
-            nc.notifications.create(f"Could not redact {node.name}", "The file is not a UTF-8 encoded text file.")
-            return
-        copy_path = redacted_copy_path(nc, node.user_path)
-        nc.files.upload(copy_path, redact_text(text))
-        nc.notifications.create(f"Redacted copy of {node.name} saved as {posixpath.basename(copy_path)}")
+        copy_path = redact_node(nc, node)
+    except UnicodeDecodeError:
+        nc.notifications.create(failure, "The file is not a UTF-8 encoded text file.")
+        return
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to redact file {file_info.fileId}: {e}")
-        nc.notifications.create(f"Could not redact {file_info.name}", "An unexpected error occurred.")
+        nc.notifications.create(failure, "An unexpected error occurred.")
+        return
+    nc.notifications.create(f"Redacted copy of {node.name} saved as {posixpath.basename(copy_path)}")
 
 
-def redact_files(user_id: str, files: list[ActionFileInfo]) -> None:
+def pseudonymize_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
+    """Write a pseudonymized copy of the file and the mapping next to the original and notify the user."""
+    failure = f"Could not pseudonymize {file_info.name}"
+    try:
+        node = nc.files.by_id(file_info.fileId)
+        if node is None or node.is_dir:
+            nc.notifications.create(failure, "The file could not be found.")
+            return
+        copy_path, mapping_path = pseudonymize_node(nc, node)
+    except UnicodeDecodeError:
+        nc.notifications.create(failure, "The file is not a UTF-8 encoded text file.")
+        return
+    except Exception as e:
+        nc.log(LogLvl.ERROR, f"Failed to pseudonymize file {file_info.fileId}: {e}")
+        nc.notifications.create(failure, "An unexpected error occurred.")
+        return
+    nc.notifications.create(
+        f"Pseudonymized copy of {node.name} saved as {posixpath.basename(copy_path)}",
+        f"The original values are in {posixpath.basename(mapping_path)}. Do not share it with the copy.",
+    )
+
+
+def process_files(
+    user_id: str, files: list[ActionFileInfo], process_file: Callable[[NextcloudApp, ActionFileInfo], None]
+) -> None:
+    """Run ``process_file`` on each file as the user who triggered the action, so Nextcloud checks their permissions."""
     nc = NextcloudApp()
     nc.set_user(user_id)
     for file_info in files:
-        redact_file(nc, file_info)
+        process_file(nc, file_info)
 
 
 @APP.post(REDACT_FILE_ACTION_HANDLER)
@@ -289,8 +372,17 @@ async def redact_file_action(
     nc: Annotated[AsyncNextcloudApp, Depends(anc_app)],
     background_tasks: BackgroundTasks,
 ):
-    # Files are accessed as the user who triggered the action, so Nextcloud enforces their permissions.
-    background_tasks.add_task(redact_files, await nc.user, files.files)
+    background_tasks.add_task(process_files, await nc.user, files.files, redact_file)
+    return JSONResponse(content={})
+
+
+@APP.post(PSEUDONYMIZE_FILE_ACTION_HANDLER)
+async def pseudonymize_file_action(
+    files: ActionFileInfoEx,
+    nc: Annotated[AsyncNextcloudApp, Depends(anc_app)],
+    background_tasks: BackgroundTasks,
+):
+    background_tasks.add_task(process_files, await nc.user, files.files, pseudonymize_file)
     return JSONResponse(content={})
 
 
@@ -301,20 +393,17 @@ def enabled_handler(enabled: bool, nc: NextcloudApp) -> str:
         if enabled:
             for provider, task_type in TASK_PROCESSING_PROVIDERS:
                 nc.providers.task_processing.register(provider, task_type)
-            nc.ui.files_dropdown_menu.register_ex(
-                REDACT_FILE_ACTION_NAME,
-                "Redact text",
-                REDACT_FILE_ACTION_HANDLER,
-                mime=REDACT_FILE_ACTION_MIME,
-                icon="img/icon.svg",
-                order=REDACT_FILE_ACTION_ORDER,
-            )
+            for name, label, route, order in FILES_ACTIONS:
+                nc.ui.files_dropdown_menu.register_ex(
+                    name, label, route, mime=TEXT_FILE_ACTION_MIME, icon="img/icon.svg", order=order
+                )
             APP_ENABLED.set()
         else:
             APP_ENABLED.clear()
             for provider, _ in TASK_PROCESSING_PROVIDERS:
                 nc.providers.task_processing.unregister(provider.id)
-            nc.ui.files_dropdown_menu.unregister(REDACT_FILE_ACTION_NAME)
+            for name, _, _, _ in FILES_ACTIONS:
+                nc.ui.files_dropdown_menu.unregister(name)
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to {'register' if enabled else 'unregister'} app features: {e}")
         # A non-empty string is shown to the Nextcloud administrator as an error.
