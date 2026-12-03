@@ -219,8 +219,14 @@ def test_pseudonymize_file_when_the_copy_cannot_be_removed(monkeypatch, caplog):
         main.pseudonymize_file(nc, make_file_info())
 
     nc.files.delete.assert_called_once_with("/dir/notes (pseudonymized).txt")
-    assert "Could not remove" in caplog.text
-    nc.notifications.create.assert_called_once_with("Could not pseudonymize notes.txt", "An unexpected error occurred.")
+    assert "Could not remove" in caplog.text and "Server Error" in caplog.text and "Forbidden" in caplog.text
+    nc.log.assert_called_once()
+    assert "Server Error" in nc.log.call_args.args[1] and "could not be removed" in nc.log.call_args.args[1]
+    nc.notifications.create.assert_called_once_with(
+        "Could not pseudonymize notes.txt",
+        "The mapping could not be written and the copy notes (pseudonymized).txt could not be removed. "
+        "Delete it, as it is of no use without the mapping.",
+    )
 
 
 def test_pseudonymize_file_writes_no_mapping_when_the_copy_fails(monkeypatch):
@@ -254,6 +260,7 @@ def test_pseudonymize_file_non_utf8(monkeypatch):
     main.pseudonymize_file(nc, make_file_info())
 
     nc.files.upload.assert_not_called()
+    nc.log.assert_not_called()
     nc.notifications.create.assert_called_once_with(
         "Could not pseudonymize notes.txt", "The file is not a UTF-8 encoded text file."
     )
@@ -299,6 +306,7 @@ def test_redact_file_non_utf8():
     main.redact_file(nc, make_file_info(name="image.txt"))
 
     nc.files.upload.assert_not_called()
+    nc.log.assert_not_called()
     nc.notifications.create.assert_called_once_with(
         "Could not redact image.txt", "The file is not a UTF-8 encoded text file."
     )
@@ -410,6 +418,47 @@ def test_process_files_goes_on_when_a_notification_fails(monkeypatch, caplog, ha
     assert nc.files.by_id.call_count == 2
     assert nc.notifications.create.call_count == 2
     assert "Could not notify" in caplog.text
+
+
+def make_action_nc(monkeypatch, raising_in: str) -> MagicMock:
+    """Return a mocked ``NextcloudApp`` for a readable ``/notes.txt`` whose step ``raising_in`` raises a decode error.
+
+    ``raising_in`` is ``"analysis"``, ``"upload of the copy"`` or ``"upload of the mapping"``.
+    """
+    nc = make_nc()
+    node = nc.files.by_id.return_value
+    node.is_dir = False
+    node.name = "notes.txt"
+    node.user_path = "/notes.txt"
+    nc.files.download.return_value = b"Hi John"
+    decode_error = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    if raising_in == "analysis":
+        monkeypatch.setattr(main, "redact_text", MagicMock(side_effect=decode_error))
+        monkeypatch.setattr(main, "pseudonymize_text", MagicMock(side_effect=decode_error))
+    else:
+        monkeypatch.setattr(main, "redact_text", lambda text: text)
+        monkeypatch.setattr(main, "pseudonymize_text", lambda text: (text, {"<PERSON_1>": "John"}))
+        nc.files.upload.side_effect = decode_error if raising_in == "upload of the copy" else [None, decode_error]
+    return nc
+
+
+@pytest.mark.parametrize(
+    ("handler", "raising_in", "subject"),
+    [
+        (main.redact_file, "analysis", "Could not redact notes.txt"),
+        (main.redact_file, "upload of the copy", "Could not redact notes.txt"),
+        (main.pseudonymize_file, "analysis", "Could not pseudonymize notes.txt"),
+        (main.pseudonymize_file, "upload of the copy", "Could not pseudonymize notes.txt"),
+        (main.pseudonymize_file, "upload of the mapping", "Could not pseudonymize notes.txt"),
+    ],
+)
+def test_files_action_reports_a_decode_error_after_the_decoding_as_a_failure(monkeypatch, handler, raising_in, subject):
+    nc = make_action_nc(monkeypatch, raising_in)
+
+    handler(nc, make_file_info())
+
+    nc.log.assert_called_once()
+    nc.notifications.create.assert_called_once_with(subject, "An unexpected error occurred.")
 
 
 def test_enabled_handler_registers_features(events):

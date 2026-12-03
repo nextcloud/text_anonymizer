@@ -287,13 +287,29 @@ def pseudonymized_copy_paths(nc: NextcloudApp, user_path: str) -> tuple[str, str
 COPY_WRITE_LOCK = threading.Lock()
 
 
+class NotUtf8Error(Exception):
+    """The file is not UTF-8 encoded text."""
+
+
+def download_text(nc: NextcloudApp, node: FsNode) -> str:
+    """Return the content of the text file ``node``.
+
+    Raises ``NotUtf8Error`` when ``node`` is not UTF-8 encoded text.
+    """
+    content = nc.files.download(node)
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise NotUtf8Error(f"{node.user_path}: {e}") from e
+
+
 def redact_node(nc: NextcloudApp, node: FsNode) -> str:
     """Write a redacted copy of the text file ``node`` next to it and return the copy's path.
 
-    Raises ``UnicodeDecodeError`` when ``node`` is not UTF-8 encoded text. The name of the copy is chosen after the
-    analysis and while ``COPY_WRITE_LOCK`` is held, until the copy is written.
+    Raises ``NotUtf8Error`` when ``node`` is not UTF-8 encoded text. The name of the copy is chosen after the analysis
+    and while ``COPY_WRITE_LOCK`` is held, until the copy is written.
     """
-    text = nc.files.download(node).decode("utf-8")
+    text = download_text(nc, node)
     redacted = redact_text(text)
     with COPY_WRITE_LOCK:
         copy_path = redacted_copy_path(nc, node.user_path)
@@ -301,26 +317,41 @@ def redact_node(nc: NextcloudApp, node: FsNode) -> str:
     return copy_path
 
 
+class OrphanedCopyError(Exception):
+    """A pseudonymized copy stays without its mapping: the mapping could not be written and the copy not removed."""
+
+    def __init__(self, copy_path: str, mapping_error: Exception):
+        super().__init__(f"its mapping failed with {mapping_error}, and the copy could not be removed")
+        self.copy_path = copy_path
+
+
 def pseudonymize_node(nc: NextcloudApp, node: FsNode) -> tuple[str, str]:
     """Write a pseudonymized copy of the text file ``node`` and the mapping beside it; return both paths.
 
-    Raises ``UnicodeDecodeError`` when ``node`` is not UTF-8 encoded text. The names of the pair are chosen after the
+    Raises ``NotUtf8Error`` when ``node`` is not UTF-8 encoded text. The names of the pair are chosen after the
     analysis and while ``COPY_WRITE_LOCK`` is held, until both files are written: two actions of this process never
     share a mapping file, and a mapping belongs to the copy written with it. When the mapping cannot be written, the
-    copy is removed again, as it is of no use without its mapping; a retry then writes the pair under the same names.
+    copy is removed again, as it is of no use without its mapping; when that fails too, ``OrphanedCopyError`` names
+    the copy that stayed, and a later attempt writes the pair under the next free names.
     """
-    text = nc.files.download(node).decode("utf-8")
+    text = download_text(nc, node)
     pseudonymized, mapping = pseudonymize_text(text)
     with COPY_WRITE_LOCK:
         copy_path, mapping_path = pseudonymized_copy_paths(nc, node.user_path)
         nc.files.upload(copy_path, pseudonymized)
         try:
             nc.files.upload(mapping_path, json.dumps(mapping, ensure_ascii=False, indent=2))
-        except Exception:
+        except Exception as mapping_error:
             try:
                 nc.files.delete(copy_path)
-            except Exception:
-                LOGGER.warning("Could not remove the pseudonymized copy %s after its mapping failed", copy_path)
+            except Exception as delete_error:
+                LOGGER.warning(
+                    "Could not remove the pseudonymized copy %s after its mapping failed with %s: %s",
+                    copy_path,
+                    mapping_error,
+                    delete_error,
+                )
+                raise OrphanedCopyError(copy_path, mapping_error) from mapping_error
             raise
     return copy_path, mapping_path
 
@@ -342,7 +373,7 @@ def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
             notify(nc, failure, "The file could not be found.")
             return
         copy_path = redact_node(nc, node)
-    except UnicodeDecodeError:
+    except NotUtf8Error:
         notify(nc, failure, "The file is not a UTF-8 encoded text file.")
         return
     except Exception as e:
@@ -361,8 +392,17 @@ def pseudonymize_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
             notify(nc, failure, "The file could not be found.")
             return
         copy_path, mapping_path = pseudonymize_node(nc, node)
-    except UnicodeDecodeError:
+    except NotUtf8Error:
         notify(nc, failure, "The file is not a UTF-8 encoded text file.")
+        return
+    except OrphanedCopyError as e:
+        nc.log(LogLvl.ERROR, f"Failed to pseudonymize file {file_info.fileId}: {e}")
+        notify(
+            nc,
+            failure,
+            f"The mapping could not be written and the copy {posixpath.basename(e.copy_path)} could not be removed. "
+            "Delete it, as it is of no use without the mapping.",
+        )
         return
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to pseudonymize file {file_info.fileId}: {e}")
