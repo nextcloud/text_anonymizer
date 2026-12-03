@@ -16,6 +16,7 @@ import main
 from batch import (
     DEFAULT_MAX_FILE_BYTES,
     MAX_FILE_BYTES_ENV,
+    max_file_bytes,
 )
 NO_LIMIT = 10**9
 
@@ -183,6 +184,24 @@ def action_info(node: FsNode, file_type: str) -> ActionFileInfo:
         mtime=0,
         userId="admin",
     )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", DEFAULT_MAX_FILE_BYTES),
+        (" ", DEFAULT_MAX_FILE_BYTES),
+        ("0", DEFAULT_MAX_FILE_BYTES),
+        (" 2048 ", 2048),
+        ("+2048", 2048),
+        ("2048.5", DEFAULT_MAX_FILE_BYTES),
+        ("0x1000", DEFAULT_MAX_FILE_BYTES),
+    ],
+)
+def test_max_file_bytes_reads_the_variable_as_an_integer(monkeypatch, raw, expected):
+    """Surrounding spaces and a sign are read as int() reads them; a fraction or a hexadecimal value is not a size."""
+    monkeypatch.setenv("TEXT_ANONYMIZER_MAX_FILE_BYTES", raw)
+    assert max_file_bytes() == expected
 
 
 def test_setting_description_names_the_default_of_the_code():
