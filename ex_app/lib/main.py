@@ -282,36 +282,46 @@ def pseudonymized_copy_paths(nc: NextcloudApp, user_path: str) -> tuple[str, str
     return copy_paths(nc, user_path, "pseudonymized", (".mapping.json",))
 
 
+# Held from choosing the name of a copy until the copy, and with a pseudonymized copy its mapping, is written: two
+# actions running at the same time in this process thus never write the same file. The analysis runs outside of it.
+COPY_WRITE_LOCK = threading.Lock()
+
+
 def redact_node(nc: NextcloudApp, node: FsNode) -> str:
     """Write a redacted copy of the text file ``node`` next to it and return the copy's path.
 
-    Raises ``UnicodeDecodeError`` when ``node`` is not UTF-8 encoded text.
+    Raises ``UnicodeDecodeError`` when ``node`` is not UTF-8 encoded text. The name of the copy is chosen after the
+    analysis and while ``COPY_WRITE_LOCK`` is held, until the copy is written.
     """
     text = nc.files.download(node).decode("utf-8")
-    copy_path = redacted_copy_path(nc, node.user_path)
-    nc.files.upload(copy_path, redact_text(text))
+    redacted = redact_text(text)
+    with COPY_WRITE_LOCK:
+        copy_path = redacted_copy_path(nc, node.user_path)
+        nc.files.upload(copy_path, redacted)
     return copy_path
 
 
 def pseudonymize_node(nc: NextcloudApp, node: FsNode) -> tuple[str, str]:
     """Write a pseudonymized copy of the text file ``node`` and the mapping beside it; return both paths.
 
-    Raises ``UnicodeDecodeError`` when ``node`` is not UTF-8 encoded text. When the mapping cannot be written,
-    the copy is removed again, as it is of no use without its mapping; a retry then writes the pair under the
-    same names.
+    Raises ``UnicodeDecodeError`` when ``node`` is not UTF-8 encoded text. The names of the pair are chosen after the
+    analysis and while ``COPY_WRITE_LOCK`` is held, until both files are written: two actions of this process never
+    share a mapping file, and a mapping belongs to the copy written with it. When the mapping cannot be written, the
+    copy is removed again, as it is of no use without its mapping; a retry then writes the pair under the same names.
     """
     text = nc.files.download(node).decode("utf-8")
-    copy_path, mapping_path = pseudonymized_copy_paths(nc, node.user_path)
     pseudonymized, mapping = pseudonymize_text(text)
-    nc.files.upload(copy_path, pseudonymized)
-    try:
-        nc.files.upload(mapping_path, json.dumps(mapping, ensure_ascii=False, indent=2))
-    except Exception:
+    with COPY_WRITE_LOCK:
+        copy_path, mapping_path = pseudonymized_copy_paths(nc, node.user_path)
+        nc.files.upload(copy_path, pseudonymized)
         try:
-            nc.files.delete(copy_path)
+            nc.files.upload(mapping_path, json.dumps(mapping, ensure_ascii=False, indent=2))
         except Exception:
-            LOGGER.warning("Could not remove the pseudonymized copy %s after its mapping failed", copy_path)
-        raise
+            try:
+                nc.files.delete(copy_path)
+            except Exception:
+                LOGGER.warning("Could not remove the pseudonymized copy %s after its mapping failed", copy_path)
+            raise
     return copy_path, mapping_path
 
 

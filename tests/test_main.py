@@ -4,6 +4,9 @@
 import asyncio
 import json
 import logging
+import threading
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import main
@@ -24,6 +27,41 @@ def make_nc(existing_paths=()):
 
     nc.files.by_path.side_effect = by_path
     return nc
+
+
+class FolderNc:
+    """A stand-in for ``NextcloudApp`` whose folder is a dict.
+
+    ``by_path`` finds what ``upload`` wrote, and ``upload`` overwrites, as a WebDAV PUT does. ``before_upload`` runs
+    before the content is stored.
+    """
+
+    def __init__(self, files: dict[str, bytes]):
+        self.store = dict(files)
+        self.nodes = {
+            file_id: SimpleNamespace(is_dir=False, name=path.rsplit("/", 1)[-1], user_path=path, content=content)
+            for file_id, (path, content) in enumerate(files.items(), start=1)
+        }
+        self.uploads = []
+        self.sent = []
+        self.logs = []
+        self.before_upload = None
+        self.files = SimpleNamespace(
+            by_path=self.by_path, by_id=self.nodes.get, download=lambda node: node.content, upload=self.upload
+        )
+        self.notifications = SimpleNamespace(create=lambda subject, message="": self.sent.append((subject, message)))
+        self.log = lambda level, content: self.logs.append(content)
+
+    def by_path(self, path):
+        if path not in self.store:
+            raise NextcloudException(404, "Not Found")
+        return path
+
+    def upload(self, path, content):
+        self.uploads.append(path)
+        if self.before_upload is not None:
+            self.before_upload(path)
+        self.store[path] = content
 
 
 def make_file_info(file_id=42, name="notes.txt"):
@@ -274,6 +312,80 @@ def test_redact_file_unexpected_error():
 
     nc.log.assert_called_once()
     nc.notifications.create.assert_called_once_with("Could not redact notes.txt", "An unexpected error occurred.")
+
+
+def in_both_together(step):
+    """Wrap the analysis ``step`` so that two runs are inside it together: each waits for the other, for up to 5 s."""
+    barrier = threading.Barrier(2, timeout=5)
+    return lambda text: (barrier.wait(), step(text))[1]
+
+
+def hold_first_upload(nc: FolderNc) -> tuple[threading.Event, threading.Event]:
+    """Make the first upload of ``nc`` wait until the second event is set; the first is set once it is waiting."""
+    writing, release = threading.Event(), threading.Event()
+
+    def before_upload(_path):
+        if not writing.is_set():
+            writing.set()
+            assert release.wait(5)
+
+    nc.before_upload = before_upload
+    return writing, release
+
+
+def run_while_one_writes(handler, nc: FolderNc, *file_infos: ActionFileInfo) -> list[str]:
+    """Run ``handler`` on each of ``file_infos`` in a thread of its own, as requests that arrive together.
+
+    The first upload waits half a second; the paths uploaded by then are returned.
+    """
+    writing, release = hold_first_upload(nc)
+    threads = [threading.Thread(target=handler, args=(nc, file_info)) for file_info in file_infos]
+    for thread in threads:
+        thread.start()
+    assert writing.wait(5)
+    # Half a second for the other run to write in, were it not held back.
+    time.sleep(0.5)
+    uploaded_by_then = list(nc.uploads)
+    release.set()
+    for thread in threads:
+        thread.join(10)
+        assert not thread.is_alive()
+    return uploaded_by_then
+
+
+def test_pseudonymize_file_runs_on_one_stem_write_a_mapping_each(monkeypatch):
+    def pseudonymize(text):
+        original = "John" if "John" in text else "Jane"
+        return text.replace(original, "<PERSON_1>"), {"<PERSON_1>": original}
+
+    monkeypatch.setattr(main, "pseudonymize_text", in_both_together(pseudonymize))
+    nc = FolderNc({"/notes.txt": b"Hi John", "/notes.md": b"Hi Jane"})
+
+    uploaded_while_one_wrote = run_while_one_writes(
+        main.pseudonymize_file, nc, make_file_info(1, "notes.txt"), make_file_info(2, "notes.md")
+    )
+
+    mappings = {path: json.loads(content) for path, content in nc.store.items() if path.endswith(".mapping.json")}
+    assert sorted(mappings) == ["/notes (pseudonymized 2).mapping.json", "/notes (pseudonymized).mapping.json"]
+    assert sorted(map(json.dumps, mappings.values())) == ['{"<PERSON_1>": "Jane"}', '{"<PERSON_1>": "John"}']
+    for subject, message in nc.sent:
+        source, copy_name = subject.removeprefix("Pseudonymized copy of ").split(" saved as ")
+        mapping_name = message.split(" in ")[1].split(".")[0] + ".mapping.json"
+        assert copy_name.split(".")[0] == mapping_name.split(".")[0]
+        assert mappings["/" + mapping_name] == {"<PERSON_1>": "John" if source.endswith(".txt") else "Jane"}
+    assert len(uploaded_while_one_wrote) == 1
+
+
+def test_redact_file_runs_twice_on_one_file_write_a_copy_each(monkeypatch):
+    monkeypatch.setattr(main, "redact_text", in_both_together(lambda text: text.replace("John", "<PERSON>")))
+    nc = FolderNc({"/notes.txt": b"Hi John"})
+
+    uploaded_while_one_wrote = run_while_one_writes(
+        main.redact_file, nc, make_file_info(1, "notes.txt"), make_file_info(1, "notes.txt")
+    )
+
+    assert sorted(nc.store) == ["/notes (redacted 2).txt", "/notes (redacted).txt", "/notes.txt"]
+    assert len(uploaded_while_one_wrote) == 1
 
 
 def test_enabled_handler_registers_features(events):
