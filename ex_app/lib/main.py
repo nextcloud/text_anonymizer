@@ -256,9 +256,9 @@ def copy_paths(nc: NextcloudApp, user_path: str, kind: str, companions: tuple[st
     """Return free paths next to ``user_path`` for its ``kind`` copy and for the ``companions`` written beside it.
 
     The copy is e.g. ``notes (redacted).txt`` or ``notes (pseudonymized).txt``; copying an existing copy such as
-    ``notes (redacted).txt`` yields ``notes (redacted 2).txt``. Each companion extends the copy's stem in place of
-    its extension, e.g. ``.mapping.json`` names ``notes (pseudonymized).mapping.json``. The number is the first
-    that leaves the copy and every companion free.
+    ``notes (redacted).txt`` yields ``notes (redacted 2).txt``. Each companion extends the copy's name, e.g.
+    ``.mapping.json`` names ``notes (pseudonymized).txt.mapping.json``, so a companion is recognized by its copy's
+    name. The number is the first that leaves the copy and every companion free.
     """
     directory, name = posixpath.split(user_path)
     stem, ext = posixpath.splitext(name)
@@ -266,7 +266,7 @@ def copy_paths(nc: NextcloudApp, user_path: str, kind: str, companions: tuple[st
     number = 1
     while True:
         copy_stem = f"{stem} ({kind})" if number == 1 else f"{stem} ({kind} {number})"
-        paths = tuple(posixpath.join(directory, copy_stem + suffix) for suffix in (ext, *companions))
+        paths = tuple(posixpath.join(directory, copy_stem + ext + suffix) for suffix in ("", *companions))
         if not any(path_exists(nc, path) for path in paths):
             return paths
         number += 1

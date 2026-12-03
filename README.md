@@ -32,7 +32,7 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
   written as the user who started the action, so Nextcloud's usual file permissions apply.
 - **"Pseudonymize text" action in Files.** It saves a pseudonymized copy next to the original, e.g.
   `notes (pseudonymized).txt`, together with the mapping from its placeholders to the original values in a JSON file
-  beside it, `notes (pseudonymized).mapping.json`. The mapping holds the original values, so keep it as private as
+  beside it, `notes (pseudonymized).txt.mapping.json`. The mapping holds the original values, so keep it as private as
   the original and do not share it with the copy.
 - **Detects Presidio's built-in entity types**, such as names, email addresses, phone numbers, locations, dates,
   credit card numbers, IBANs, IP addresses, URLs and several country-specific ID numbers. See Presidio's

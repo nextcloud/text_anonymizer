@@ -128,31 +128,42 @@ def test_redacted_copy_path(user_path, existing, expected):
 @pytest.mark.parametrize(
     ("user_path", "existing", "expected"),
     [
-        ("/notes.txt", (), ("/notes (pseudonymized).txt", "/notes (pseudonymized).mapping.json")),
-        ("/dir/notes.md", (), ("/dir/notes (pseudonymized).md", "/dir/notes (pseudonymized).mapping.json")),
+        ("/notes.txt", (), ("/notes (pseudonymized).txt", "/notes (pseudonymized).txt.mapping.json")),
+        ("/dir/notes.md", (), ("/dir/notes (pseudonymized).md", "/dir/notes (pseudonymized).md.mapping.json")),
         ("/README", (), ("/README (pseudonymized)", "/README (pseudonymized).mapping.json")),
         (
             "/notes.txt",
             ("/notes (pseudonymized).txt",),
-            ("/notes (pseudonymized 2).txt", "/notes (pseudonymized 2).mapping.json"),
+            ("/notes (pseudonymized 2).txt", "/notes (pseudonymized 2).txt.mapping.json"),
         ),
         # A mapping without its copy moves the pair to the next number, so the two always belong together.
         (
             "/notes.txt",
-            ("/notes (pseudonymized).mapping.json",),
-            ("/notes (pseudonymized 2).txt", "/notes (pseudonymized 2).mapping.json"),
+            ("/notes (pseudonymized).txt.mapping.json",),
+            ("/notes (pseudonymized 2).txt", "/notes (pseudonymized 2).txt.mapping.json"),
         ),
         (
             "/notes.txt",
-            ("/notes (pseudonymized).txt", "/notes (pseudonymized).mapping.json", "/notes (pseudonymized 2).txt"),
-            ("/notes (pseudonymized 3).txt", "/notes (pseudonymized 3).mapping.json"),
+            ("/notes (pseudonymized).txt", "/notes (pseudonymized).txt.mapping.json", "/notes (pseudonymized 2).txt"),
+            ("/notes (pseudonymized 3).txt", "/notes (pseudonymized 3).txt.mapping.json"),
         ),
-        ("/notes (pseudonymized 3).txt", (), ("/notes (pseudonymized).txt", "/notes (pseudonymized).mapping.json")),
+        ("/notes (pseudonymized 3).txt", (), ("/notes (pseudonymized).txt", "/notes (pseudonymized).txt.mapping.json")),
+        (
+            "/notes (pseudonymized).txt",
+            ("/notes (pseudonymized).txt", "/notes (pseudonymized).txt.mapping.json"),
+            ("/notes (pseudonymized 2).txt", "/notes (pseudonymized 2).txt.mapping.json"),
+        ),
         # The copy of a redacted copy keeps the redaction in its name.
         (
             "/notes (redacted).txt",
             ("/notes (redacted).txt",),
-            ("/notes (redacted) (pseudonymized).txt", "/notes (redacted) (pseudonymized).mapping.json"),
+            ("/notes (redacted) (pseudonymized).txt", "/notes (redacted) (pseudonymized).txt.mapping.json"),
+        ),
+        # Files with one stem get a pair each: the extension tells their copies apart.
+        (
+            "/notes.md",
+            ("/notes (pseudonymized).txt", "/notes (pseudonymized).txt.mapping.json"),
+            ("/notes (pseudonymized).md", "/notes (pseudonymized).md.mapping.json"),
         ),
     ],
 )
@@ -182,12 +193,15 @@ def test_pseudonymize_file_uploads_copy_and_mapping(monkeypatch):
     nc.files.by_id.assert_called_once_with(42)
     assert [call.args for call in nc.files.upload.call_args_list] == [
         ("/dir/notes (pseudonymized).txt", "Hi <PERSON_1>"),
-        ("/dir/notes (pseudonymized).mapping.json", json.dumps({"<PERSON_1>": "John"}, ensure_ascii=False, indent=2)),
+        (
+            "/dir/notes (pseudonymized).txt.mapping.json",
+            json.dumps({"<PERSON_1>": "John"}, ensure_ascii=False, indent=2),
+        ),
     ]
     nc.files.delete.assert_not_called()
     nc.notifications.create.assert_called_once_with(
         "Pseudonymized copy of notes.txt saved as notes (pseudonymized).txt",
-        "The original values are in notes (pseudonymized).mapping.json. Do not share it with the copy.",
+        "The original values are in notes (pseudonymized).txt.mapping.json. Do not share it with the copy.",
     )
 
 
@@ -374,13 +388,38 @@ def test_pseudonymize_file_runs_on_one_stem_write_a_mapping_each(monkeypatch):
     )
 
     mappings = {path: json.loads(content) for path, content in nc.store.items() if path.endswith(".mapping.json")}
-    assert sorted(mappings) == ["/notes (pseudonymized 2).mapping.json", "/notes (pseudonymized).mapping.json"]
+    assert sorted(mappings) == [
+        "/notes (pseudonymized).md.mapping.json",
+        "/notes (pseudonymized).txt.mapping.json",
+    ]
     assert sorted(map(json.dumps, mappings.values())) == ['{"<PERSON_1>": "Jane"}', '{"<PERSON_1>": "John"}']
     for subject, message in nc.sent:
         source, copy_name = subject.removeprefix("Pseudonymized copy of ").split(" saved as ")
-        mapping_name = message.split(" in ")[1].split(".")[0] + ".mapping.json"
-        assert copy_name.split(".")[0] == mapping_name.split(".")[0]
+        mapping_name = message.removeprefix("The original values are in ")
+        mapping_name = mapping_name.removesuffix(". Do not share it with the copy.")
+        assert mapping_name == copy_name + ".mapping.json"
         assert mappings["/" + mapping_name] == {"<PERSON_1>": "John" if source.endswith(".txt") else "Jane"}
+    assert len(uploaded_while_one_wrote) == 1
+
+
+def test_pseudonymize_file_runs_twice_on_one_file_write_a_pair_each(monkeypatch):
+    def pseudonymize(text):
+        return text.replace("John", "<PERSON_1>"), {}
+
+    monkeypatch.setattr(main, "pseudonymize_text", in_both_together(pseudonymize))
+    nc = FolderNc({"/notes.txt": b"Hi John"})
+
+    uploaded_while_one_wrote = run_while_one_writes(
+        main.pseudonymize_file, nc, make_file_info(1, "notes.txt"), make_file_info(1, "notes.txt")
+    )
+
+    assert sorted(nc.store) == [
+        "/notes (pseudonymized 2).txt",
+        "/notes (pseudonymized 2).txt.mapping.json",
+        "/notes (pseudonymized).txt",
+        "/notes (pseudonymized).txt.mapping.json",
+        "/notes.txt",
+    ]
     assert len(uploaded_while_one_wrote) == 1
 
 
