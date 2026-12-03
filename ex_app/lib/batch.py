@@ -439,7 +439,7 @@ def redact_folder(
             if node.user_path in copies and not is_redacted_copy(node.user_path):
                 LOGGER.warning("Failed to redact %s: %s", node.user_path, e)
                 report.results.append(FileResult(node, STATUS_FAILED, str(e) or e.__class__.__name__))
-        files = [node for node in files if node.user_path not in copies]
+        files = [node for node in files if node.user_path not in copies or is_redacted_copy(node.user_path)]
     for index, node in enumerate(files, 1):
         if on_progress is not None:
             on_progress(index, len(files), node.name)
