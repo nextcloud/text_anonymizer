@@ -30,10 +30,10 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
   copy next to the original, e.g. `notes (redacted).txt` (then `notes (redacted 2).txt`, and so on), and leaves the
   original file unchanged. A notification tells the user when the copy is ready or why it failed. Files are read and
   written as the user who started the action, so Nextcloud's usual file permissions apply.
-- **"Pseudonymize text" action in Files.** It saves a pseudonymized copy next to the original, e.g.
-  `notes (pseudonymized).txt`, together with the mapping from its placeholders to the original values in a JSON file
-  beside it, `notes (pseudonymized).txt.mapping.json`. The mapping holds the original values, so keep it as private as
-  the original and do not share it with the copy.
+- **"Pseudonymize text" action in Files.** It does the same as the `reversible` mode of the redact task, for a file: it
+  saves a pseudonymized copy next to the original, e.g. `notes (pseudonymized).txt`, together with the mapping from its
+  placeholders to the original values in a JSON file beside it, `notes (pseudonymized).txt.mapping.json`. The mapping
+  holds the original values, so keep it as private as the original and do not share it with the copy.
 - **Detects Presidio's built-in entity types**, such as names, email addresses, phone numbers, locations, dates,
   credit card numbers, IBANs, IP addresses, URLs and several country-specific ID numbers. See Presidio's
   [list of supported entities](https://presidio.dataprivacystack.org/supported_entities/).

@@ -18,7 +18,7 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 - **Redact sensitive text**: a TaskProcessing task that replaces each PII entity with a placeholder naming its type, e.g. `Call John at 555-123-4567` becomes `Call <PERSON> at <PHONE_NUMBER>`. Its reversible mode numbers the placeholders per type, e.g. `Call <PERSON_1> at <PHONE_NUMBER_1>`, and returns the mapping from each placeholder to its original value.
 - **Contains sensitive text**: a TaskProcessing task that answers only "true" or "false" to whether a text holds personal data. Dates and URLs do not count for it, as they turn up in ordinary sentences. A match inside a URL counts when Presidio scores it above the URL, so an e-mail address, an IBAN or a card number inside a link is found, while a phone number inside a link (0.40 against the link's 0.60) is not.
 - **Redact text files**: a "Redact text" action in Files that saves a redacted copy next to the original text file, which is left unchanged.
-- **Pseudonymize text files**: a "Pseudonymize text" action in Files that saves a pseudonymized copy next to the original text file, with a JSON file holding the mapping from its placeholders to the original values.
+- **Pseudonymize text files**: a "Pseudonymize text" action in Files that does the same as the reversible mode of the redact task for a file: it saves a pseudonymized copy next to the original text file, with a JSON file holding the mapping from its placeholders to the original values.
 - Detects names, email addresses, phone numbers, locations, dates, credit card numbers, IBANs, IP addresses, URLs and more.
 - Handles long texts and reports task progress.
 

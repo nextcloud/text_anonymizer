@@ -18,8 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "false" depending on whether the input text contains PII. Dates and URLs do not count.
 - `reversible` mode for the "Redact sensitive text" TaskProcessing task type, which replaces each PII entity with a
   numbered placeholder per type and returns the mapping from the placeholders to the original values as a second output.
-- "Pseudonymize text" file action for text files, which saves a pseudonymized copy next to the original, together with
-  the mapping from its placeholders to the original values in a JSON file beside it.
+- "Pseudonymize text" file action for text files, which applies the `reversible` mode of the redact task to a file and
+  saves a pseudonymized copy next to the original, together with the mapping from its placeholders to the original
+  values in a JSON file beside it.
 
 ## [0.1.0] - 2026-11-10
 
