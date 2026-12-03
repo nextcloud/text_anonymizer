@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - "Contains sensitive text?" (`text_anonymizer:contains_pii`) TaskProcessing task type, which returns "true" or
   "false" depending on whether the input text contains PII. Dates and URLs do not count.
+- `pseudonymize` mode for the "Redact sensitive text" TaskProcessing task type, which replaces each PII entity with a
+  numbered placeholder per type and returns the mapping from the placeholders to the original values as a second output.
 
 ## [0.1.0] - 2026-11-10
 

@@ -18,7 +18,9 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
   - **Detect sensitive text** (`text_anonymizer:detect_pii`) lists each distinct PII entity found in the input as a
     `TYPE: value` line, in order of first appearance. The output is empty if nothing was found.
   - **Redact sensitive text** (`text_anonymizer:redact_pii`) replaces each PII entity with a placeholder naming its
-    type, e.g. `Call John at 555-123-4567` becomes `Call <PERSON> at <PHONE_NUMBER>`.
+    type, e.g. `Call John at 555-123-4567` becomes `Call <PERSON> at <PHONE_NUMBER>`. Its `pseudonymize` mode numbers
+    the placeholders per type instead, e.g. `Call <PERSON_1> at <PHONE_NUMBER_1>`, and returns the mapping from each
+    placeholder to its original value as a second output.
   - **Contains sensitive text?** (`text_anonymizer:contains_pii`) answers only `true` or `false`, for flows that
     need to know whether a text is safe to pass on. Dates and URLs do not count for it, as they turn up in ordinary
     sentences; the other two tasks still list and replace them. A match inside a URL counts when Presidio scores it
@@ -50,8 +52,10 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
   will be missed.
 - **Detection is not perfect.** Presidio combines pattern matching with a statistical model, so it can miss entities
   and flag text that is not sensitive. Check the output before relying on it, especially for sensitive data.
-- **Redaction cannot be undone.** Every entity of the same type gets the same placeholder, so the output does not show
-  whether two `<PERSON>` placeholders refer to the same person, and the original values cannot be recovered from it.
+- **Redaction cannot be undone.** In the default mode, every entity of the same type gets the same placeholder, so the
+  output does not show whether two `<PERSON>` placeholders refer to the same person, and the original values cannot be
+  recovered from it. The `pseudonymize` mode keeps them recoverable through its mapping, which therefore holds the
+  original values and needs the same care as the input.
 - **Detection output contains the sensitive values.** The "Detect sensitive text" task returns the values it found,
   so its output needs the same care as the input.
 - **Only plain text files.** The Files action is offered only for `text/*` files and only works with UTF-8 encoded
