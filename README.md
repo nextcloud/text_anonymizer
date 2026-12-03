@@ -32,6 +32,9 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
   written as the user who started the action, so Nextcloud's usual file permissions apply. A redacted copy is never
   redacted again: when the original has changed since, a new copy is written next to the older one, which stays
   until it is deleted.
+- **Files larger than 10 MiB are skipped**, as redacting a file of that size takes minutes. The "Redact text"
+  action says so in its notification. The limit is the environment variable `TEXT_ANONYMIZER_MAX_FILE_BYTES` of
+  the app, in bytes; its default is `10485760`.
 - **"Pseudonymize text" action in Files.** It does the same as the `reversible` mode of the redact task, for a file: it
   saves a pseudonymized copy next to the original, e.g. `notes (pseudonymized).txt`, together with the mapping from its
   placeholders to the original values in a JSON file beside it, `notes (pseudonymized).txt.mapping.json`. The mapping
