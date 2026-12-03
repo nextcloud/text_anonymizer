@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Redacted copies of text files: the size limit, the name of the copy and what is remembered about a copy."""
+"""Folder-level batch redaction: recursive text file collection, size and MIME guards, per-file results."""
 
 import functools
 import json
@@ -11,8 +11,9 @@ import posixpath
 import re
 from collections.abc import Callable, Iterable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+from anonymizer import redact_text
 from nc_py_api import NextcloudApp, NextcloudException
 from nc_py_api.files import FsNode
 
@@ -30,7 +31,28 @@ REDACTED_SUFFIX_RE = re.compile(r" \(redacted(?: \d+)?\)$")
 RECORD_KEY_PREFIX = "redacted_copy_etag/"
 RECORDS_PER_REQUEST = 200
 
+# Structured-text types are accepted beyond text/* so exports such as JSON and YAML are covered too.
+TEXT_MIMES = frozenset(
+    {
+        "application/ecmascript",
+        "application/javascript",
+        "application/json",
+        "application/toml",
+        "application/x-sh",
+        "application/x-shellscript",
+        "application/x-yaml",
+        "application/xml",
+        "application/yaml",
+    }
+)
+TEXT_MIME_SUFFIXES = ("+json", "+xml", "+yaml", "+yml")
+
 RedactFn = Callable[[str], str]
+ProgressCallback = Callable[[int, int, str], None]
+
+STATUS_REDACTED = "redacted"
+STATUS_FAILED = "failed"
+STATUS_SKIPPED = "skipped"
 
 
 @functools.cache
@@ -70,6 +92,12 @@ class OversizeFileError(Exception):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+
+def is_text_mime(mimetype: str) -> bool:
+    """Whether a DAV-reported MIME type holds redactable text (text/* plus structured-text types)."""
+    mime = (mimetype or "").lower()
+    return mime.startswith("text/") or mime in TEXT_MIMES or mime.endswith(TEXT_MIME_SUFFIXES)
 
 
 def path_exists(nc: NextcloudApp, user_path: str) -> bool:
@@ -181,6 +209,67 @@ def redacted_copy_is_fresh(node: FsNode, copies: dict[str, list[FsNode]], record
     return any(copy.file_id in record.copy_ids for copy in copies.get(node.user_path, []))
 
 
+@dataclass
+class FileResult:
+    node: FsNode
+    status: str
+    detail: str = ""
+    """Copy path for redacted files, skip reason or error message otherwise."""
+
+
+@dataclass
+class BatchReport:
+    folder_name: str
+    results: list[FileResult] = field(default_factory=list)
+
+    def _with_status(self, status: str) -> list[FileResult]:
+        return [result for result in self.results if result.status == status]
+
+    @property
+    def redacted(self) -> list[FileResult]:
+        return self._with_status(STATUS_REDACTED)
+
+    @property
+    def failed(self) -> list[FileResult]:
+        return self._with_status(STATUS_FAILED)
+
+    @property
+    def skipped(self) -> list[FileResult]:
+        return self._with_status(STATUS_SKIPPED)
+
+    @property
+    def processed_count(self) -> int:
+        return len(self.redacted) + len(self.failed)
+
+    @property
+    def found_any(self) -> bool:
+        return bool(self.results)
+
+
+def collect_text_files(nc: NextcloudApp, folder: FsNode, max_bytes: int) -> tuple[list[FsNode], list[FileResult]]:
+    """Recursively collect text files under ``folder`` as ``(processable, oversize-skipped)``.
+
+    Non-text files are ignored outright; text files over ``max_bytes`` are reported so each can be warned about.
+    """
+    files: list[FsNode] = []
+    oversize: list[FileResult] = []
+    folders = [folder]
+    while folders:
+        current = folders.pop()
+        for node in nc.files.listdir(current):
+            if node.is_dir:
+                folders.append(node)
+            elif is_text_mime(node.info.mimetype):
+                reason = oversize_detail(node.info.size, max_bytes)
+                if reason is None:
+                    files.append(node)
+                else:
+                    oversize.append(FileResult(node, STATUS_SKIPPED, reason))
+    files.sort(key=lambda node: node.user_path)
+    oversize.sort(key=lambda result: result.node.user_path)
+    return files, oversize
+
+
 def redact_file_copy(
     nc: NextcloudApp,
     node: FsNode,
@@ -228,3 +317,42 @@ def redact_file_copy(
             e,
         )
     return copy_path
+
+
+def redact_folder(
+    nc: NextcloudApp,
+    folder: FsNode,
+    redact: RedactFn | None = None,
+    on_progress: ProgressCallback | None = None,
+    max_bytes: int | None = None,
+) -> BatchReport:
+    """Redact every text file under ``folder`` recursively, writing each copy next to its original.
+
+    Files are processed one at a time; a failing file is recorded and the run continues, so files redacted
+    before the failure keep their copies. A file whose redacted copy already exists and is newer than the
+    original is skipped, so a repeated action on an unchanged folder is a no-op. ``on_progress`` is called
+    with ``(index, total, filename)`` before each file is processed.
+    """
+    if redact is None:
+        redact = redact_text
+    limit = max_file_bytes() if max_bytes is None else max_bytes
+    report = BatchReport(folder_name=folder.name)
+    files, oversize = collect_text_files(nc, folder, limit)
+    report.results.extend(oversize)
+    total = len(files)
+    for index, node in enumerate(files, 1):
+        if on_progress is not None:
+            on_progress(index, total, node.name)
+        try:
+            detail = redact_file_copy(nc, node, redact)
+        except UnicodeDecodeError:
+            report.results.append(FileResult(node, STATUS_FAILED, "not a UTF-8 encoded text file"))
+        except Exception as e:
+            LOGGER.exception("Failed to redact %s", node.user_path)
+            report.results.append(FileResult(node, STATUS_FAILED, str(e) or e.__class__.__name__))
+        else:
+            if detail is None:
+                report.results.append(FileResult(node, STATUS_SKIPPED, "a redacted copy is already up to date"))
+            else:
+                report.results.append(FileResult(node, STATUS_REDACTED, detail))
+    return report
