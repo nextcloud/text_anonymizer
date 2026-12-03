@@ -32,15 +32,9 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
   written as the user who started the action, so Nextcloud's usual file permissions apply. A redacted copy is never
   redacted again: when the original has changed since, a new copy is written next to the older one, which stays
   until it is deleted.
-- **"Redact all text files" action for folders.** Folders have an entry that redacts every text file in them, in
-  their subfolders too, one file at a time. Each copy is saved next to its original, as the "Redact text" action
-  saves it, and a file that already has a copy of its current content is skipped. One notification sums up how many
-  files were redacted, failed and skipped; the server log names the failed and oversized files and the folders that
-  could not be read. Besides `text/*` files, the folder action takes structured text such as JSON, YAML, XML and
-  shell scripts. SVG images are left alone.
-- **Files larger than 10 MiB are skipped**, by both actions, as redacting a file of that size takes minutes. The
-  "Redact text" action says so in its notification. The limit is the environment variable
-  `TEXT_ANONYMIZER_MAX_FILE_BYTES` of the app, in bytes; its default is `10485760`.
+- **Files larger than 10 MiB are skipped**, as redacting a file of that size takes minutes. The "Redact text"
+  action says so in its notification. The limit is the environment variable `TEXT_ANONYMIZER_MAX_FILE_BYTES` of
+  the app, in bytes; its default is `10485760`.
 - **Detects Presidio's built-in entity types**, such as names, email addresses, phone numbers, locations, dates,
   credit card numbers, IBANs, IP addresses, URLs and several country-specific ID numbers. See Presidio's
   [list of supported entities](https://presidio.dataprivacystack.org/supported_entities/).
@@ -66,8 +60,8 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
 - **Detection output and the reversible mapping contain the sensitive values.** The "Detect sensitive text" task
   returns the values it found, and the reversible mode of the redact task returns the mapping from its placeholders to
   the original values, so both need the same care as the input.
-- **Only plain text files.** The "Redact text" action is offered for `text/*` files only, and both actions work
-  only with UTF-8 encoded content. Documents such as ODT, DOCX or PDF are not supported.
+- **Only plain text files.** The Files action is offered only for `text/*` files and only works with UTF-8 encoded
+  content. Documents such as ODT, DOCX or PDF are not supported.
 - **One task at a time.** Tasks are processed one after another, on the CPU only. The first task after the app starts
   takes several seconds longer while the spaCy model loads.
 - **Entities split across chunks may be missed.** In texts longer than 10,000 characters, an entity that happens to
