@@ -341,10 +341,11 @@ def redact_folder(
     """Redact every text file under ``folder`` recursively, writing each copy next to its original.
 
     Files are processed one at a time; a failing file is recorded and the run continues, so files redacted
-    before the failure keep their copies. A redacted copy is skipped whatever its age, and a file is skipped too
-    when a redacted copy of it was made from the content it still has, i.e. while the etag remembered for the
-    file is the one it has now, so a repeated action on an unchanged folder is a no-op. ``on_progress`` is called
-    with ``(index, total, filename)`` before each file is processed.
+    before the failure keep their copies. A subfolder that cannot be listed is recorded too and its files are
+    left out. A redacted copy is skipped whatever its age, and a file is skipped too when a redacted copy of it was
+    made from the content it still has, i.e. while the etag remembered for the file is the one it has now, so a
+    repeated action on an unchanged folder is a no-op. ``on_progress`` is called with ``(index, total, filename)``
+    before each file is processed.
     """
     if redact is None:
         redact = redact_text
