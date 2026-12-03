@@ -250,17 +250,24 @@ class BatchReport:
         return bool(self.results)
 
 
-def collect_text_files(nc: NextcloudApp, folder: FsNode, max_bytes: int) -> tuple[list[FsNode], list[FileResult]]:
-    """Recursively collect text files under ``folder`` as ``(processable, oversize-skipped)``.
+def collect_text_files(
+    nc: NextcloudApp, folder: FsNode, max_bytes: int
+) -> tuple[list[FsNode], list[FileResult], dict[str, list[FsNode]]]:
+    """Recursively collect text files under ``folder`` as ``(processable, oversize-skipped, redacted-copies)``.
 
     Non-text files are ignored outright; text files over ``max_bytes`` are reported so each can be warned about.
+    ``redacted-copies`` holds every redacted copy found, keyed by the path of its original.
     """
     files: list[FsNode] = []
     oversize: list[FileResult] = []
+    copies: dict[str, list[FsNode]] = {}
     folders = [folder]
     while folders:
         current = folders.pop()
-        for node in nc.files.listdir(current):
+        nodes = nc.files.listdir(current)
+        for original, found in redacted_copies_by_original(nodes).items():
+            copies.setdefault(original, []).extend(found)
+        for node in nodes:
             if node.is_dir:
                 folders.append(node)
             elif is_text_mime(node.info.mimetype):
@@ -272,7 +279,7 @@ def collect_text_files(nc: NextcloudApp, folder: FsNode, max_bytes: int) -> tupl
                     LOGGER.warning("Skipped %s: %s", node.user_path, reason)
     files.sort(key=lambda node: node.user_path)
     oversize.sort(key=lambda result: result.node.user_path)
-    return files, oversize
+    return files, oversize, copies
 
 
 def redact_file_copy(
@@ -334,23 +341,38 @@ def redact_folder(
     """Redact every text file under ``folder`` recursively, writing each copy next to its original.
 
     Files are processed one at a time; a failing file is recorded and the run continues, so files redacted
-    before the failure keep their copies. A redacted copy is skipped whatever its age, and a file whose
-    redacted copy is newer than itself is skipped too, so a repeated action on an unchanged folder is a
-    no-op. ``on_progress`` is called with ``(index, total, filename)`` before each file is processed.
+    before the failure keep their copies. A redacted copy is skipped whatever its age, and a file is skipped too
+    when a redacted copy of it was made from the content it still has, i.e. while the etag remembered for the
+    file is the one it has now, so a repeated action on an unchanged folder is a no-op. ``on_progress`` is called
+    with ``(index, total, filename)`` before each file is processed.
     """
     if redact is None:
         redact = redact_text
     limit = max_file_bytes() if max_bytes is None else max_bytes
-    report = BatchReport(folder_name=folder.name)
-    files, oversize = collect_text_files(nc, folder, limit)
-    report.results.extend(oversize)
-    total = len(files)
+    files, oversize, copies = collect_text_files(nc, folder, limit)
+    report = BatchReport(
+        folder_name=folder.name,
+        results=oversize,
+    )
+    # Every original needs its record, also one with no copy in this folder: another user may hold a current copy.
+    try:
+        records = copy_records(nc, [node for node in files if not is_redacted_copy(node.user_path)])
+    except NextcloudException as e:
+        # Without the records a file with a copy can be neither redacted again nor taken for done.
+        records = {}
+        for node in files:
+            if node.user_path in copies and not is_redacted_copy(node.user_path):
+                report.results.append(FileResult(node, STATUS_FAILED, str(e) or e.__class__.__name__))
+        files = [node for node in files if node.user_path not in copies]
     for index, node in enumerate(files, 1):
         if on_progress is not None:
-            on_progress(index, total, node.name)
+            on_progress(index, len(files), node.name)
         try:
             if is_redacted_copy(node.user_path):
                 report.results.append(FileResult(node, STATUS_SKIPPED, "a redacted copy is never redacted again"))
+                continue
+            if redacted_copy_is_fresh(node, copies, records.get(node.info.fileid)):
+                report.results.append(FileResult(node, STATUS_SKIPPED, "a redacted copy is already up to date"))
                 continue
             detail = redact_file_copy(nc, node, redact)
         except UnicodeDecodeError:

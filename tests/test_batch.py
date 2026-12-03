@@ -314,7 +314,7 @@ def test_folder_batch_numbers_copies_when_one_exists():
     report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
     assert "docs/notes (redacted 2).txt" in nc.files.uploads
     assert list(nc.files.uploads) == ["docs/notes (redacted 2).txt"]
-    # The old copy is older than its original and is still left alone.
+    # Nothing is remembered about the old copy, and it is still left alone.
     assert [result.node.name for result in report.skipped] == ["notes (redacted).txt"]
 
 
@@ -334,6 +334,25 @@ def test_partial_failure_names_failed_file_and_keeps_other_copies():
     assert "docs/01-good (redacted).txt" in nc.files.uploads
     assert "docs/03-good (redacted).txt" in nc.files.uploads
     assert len(nc.files.uploads) == 2
+
+
+def test_files_whose_records_cannot_be_read_are_reported_and_the_run_goes_on():
+    """The records are read where the freshness of each file is decided; their failure must not end the run."""
+    nc, docs = build_folder_tree(
+        [
+            ("docs/01-good.txt", b"one", "text/plain"),
+            ("docs/02-copy.txt", b"two", "text/plain"),
+            ("docs/02-copy (redacted).txt", b"copy", "text/plain"),
+        ]
+    )
+    with_copy = nc.files.nodes["docs/02-copy.txt"]
+    remember(nc, with_copy)
+    nc.appconfig_ex.unreadable.add(batch.RECORD_KEY_PREFIX + str(with_copy.info.fileid))
+    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert [result.node.name for result in report.redacted] == ["01-good.txt"]
+    # The file with a copy cannot be judged; it is neither redacted again nor taken for done.
+    assert [(result.node.name, result.detail) for result in report.failed] == [("02-copy.txt", "[503] Server error")]
+    assert list(nc.files.uploads) == ["docs/01-good (redacted).txt"]
 
 
 def test_batch_summary_notification_counts_and_no_file_names():
@@ -436,13 +455,32 @@ def test_folder_batch_ignores_binary_files():
             ("docs/sub/image.jpeg", b"\xff\xd8", "image/jpeg"),
         ]
     )
-    files, oversize = collect_text_files(nc, docs, NO_LIMIT)
+    files, oversize, _copies = collect_text_files(nc, docs, NO_LIMIT)
     assert [node.user_path for node in files] == ["docs/readme.txt"]
     assert oversize == []
     report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
     assert report.processed_count == 1
     assert nc.files.downloads == ["docs/readme.txt"]
     assert list(nc.files.uploads) == ["docs/readme (redacted).txt"]
+
+
+def test_collect_text_files_indexes_the_redacted_copies_by_original():
+    nc, docs = build_folder_tree(
+        [
+            ("docs/a.txt", b"one", "text/plain"),
+            ("docs/a (redacted).txt", b"copy", "text/plain"),
+            ("docs/a (redacted 2).txt", b"copy", "text/plain"),
+            ("docs/b (redacted).md", b"copy of another file", "text/markdown"),
+            ("docs/sub/a (redacted).txt", b"copy in another folder", "text/plain"),
+            ("docs/report (redacted final).txt", b"not a redacted copy", "text/plain"),
+        ]
+    )
+    _files, _oversize, copies = collect_text_files(nc, docs, NO_LIMIT)
+    assert {original: [copy.user_path for copy in found] for original, found in sorted(copies.items())} == {
+        "docs/a.txt": ["docs/a (redacted).txt", "docs/a (redacted 2).txt"],
+        "docs/b.md": ["docs/b (redacted).md"],
+        "docs/sub/a.txt": ["docs/sub/a (redacted).txt"],
+    }
 
 
 @pytest.mark.parametrize(
@@ -683,8 +721,39 @@ def edit(nc: FakeNc, user_path: str, content: bytes, last_modified=None) -> FsNo
     return nc.files.add_file(user_path, content, "text/plain", last_modified)
 
 
+def shared_file(owner: FakeNc, original: FsNode, sharee: FakeNc, path: str) -> FsNode:
+    """``original`` as ``sharee`` sees it through a single-file share, at ``path`` in his root.
+
+    The same file ids and etag. The records are those of the file, whoever redacts it: both doubles share the store.
+    """
+    sharee.appconfig_ex = owner.appconfig_ex
+    sharee.files.add_dir(posixpath.dirname(path))
+    node = FsNode(
+        f"files/bob/{path}",
+        fileid=original.info.fileid,
+        file_id=original.file_id,
+        mimetype="text/plain",
+        size=original.info.size,
+        content_length=original.info.size,
+        last_modified=original.info.last_modified,
+        etag=original.etag,
+    )
+    sharee.files.nodes[path] = node
+    sharee.files.contents[path] = owner.files.contents[original.user_path]
+    return node
+
+
 def _never_called(text: str) -> str:
     pytest.fail(f"redact was called with {len(text)} characters")
+
+
+def test_original_is_fresh_while_one_of_its_copies_is_of_its_current_content():
+    """What counts is the remembered etag, not the times: the copies may be older than the original."""
+    nc, docs = _copies_tree()
+    report = redact_folder(nc, docs, redact=_never_called, max_bytes=NO_LIMIT)
+    assert [result.node.name for result in report.skipped] == ["a (redacted 2).txt", "a (redacted).txt", "a.txt"]
+    assert nc.files.downloads == []
+    assert nc.files.uploads == {}
 
 
 def test_redacted_copies_are_skipped_whatever_their_age():
@@ -763,6 +832,74 @@ def _redacted_once() -> tuple[FakeNc, FsNode, FsNode]:
     return nc, docs, original
 
 
+@pytest.mark.parametrize(
+    ("change", "time_of_the_change"),
+    [
+        ("a restored older version", datetime.timedelta(days=-30)),
+        ("a synced file that kept an old local timestamp", datetime.timedelta(days=-300)),
+    ],
+)
+def test_a_content_change_that_makes_the_file_no_newer_gets_a_new_copy(change, time_of_the_change):
+    """The copy is newer than the original both times, so the modification time alone would say "up to date"."""
+    nc, docs, original = _redacted_once()
+    old_time = FakeFiles.ADDED_AT + time_of_the_change
+    nc.files.add_file("docs/a.txt", b"call Jane at 555-0200", "text/plain", last_modified=old_time)
+    assert nc.files.nodes["docs/a (redacted).txt"].info.last_modified > old_time
+    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert change and [result.node.name for result in report.redacted] == ["a.txt"]
+    assert sorted(nc.files.uploads) == ["docs/a (redacted 2).txt", "docs/a (redacted).txt"]
+
+
+def test_a_deleted_copy_leaves_the_original_not_fresh():
+    """The remembered etag alone does not make a file up to date: a copy has to exist."""
+    nc, docs, _original = _redacted_once()
+    del nc.files.nodes["docs/a (redacted).txt"]
+    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert [result.detail for result in report.redacted] == ["docs/a (redacted).txt"]
+
+
+def test_the_copy_remembers_the_etag_its_original_had_in_the_listing():
+    """The record is the etag the decision was based on, so a change after the listing shows up in the next run."""
+    nc, docs, original = _redacted_once()
+    [recorded] = nc.appconfig_ex.values.values()
+    assert list(nc.appconfig_ex.values) == [batch.RECORD_KEY_PREFIX + str(original.info.fileid)]
+    copy_id = nc.files.nodes["docs/a (redacted).txt"].file_id
+    assert json.loads(recorded) == {"etag": original.etag_unquoted, "copies": [copy_id]}
+
+
+def test_a_run_reads_the_records_of_its_folder_in_one_request_and_a_repeat_downloads_nothing(monkeypatch):
+    """One request carries the records of a folder, whatever its size.
+
+    200 keys per request, none per file; each copy is added to the record of its file as it is under the lock,
+    read in a request of its own.
+    """
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs")
+    originals = [nc.files.add_file(f"docs/{number}.txt", b"one", "text/plain") for number in range(5)]
+    keys = [batch.RECORD_KEY_PREFIX + str(node.info.fileid) for node in originals]
+    redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    # The first run reads the records too: also where it sees no copy, another user may hold a current one.
+    assert nc.appconfig_ex.calls == [
+        ("get_values", keys),
+        *[call for key in keys for call in (("get_values", [key]), ("set_value", key))],
+    ]
+    nc.appconfig_ex.calls.clear()
+    nc.files.downloads.clear()
+    report = redact_folder(nc, docs, redact=_never_called, max_bytes=NO_LIMIT)
+    assert nc.files.downloads == []
+    assert nc.appconfig_ex.calls == [("get_values", keys)]
+    details = [result.detail for result in report.skipped]
+    assert details.count("a redacted copy is already up to date") == 5
+    assert details.count("a redacted copy is never redacted again") == 5
+    # A single-file action reads the one record it needs once, under the lock.
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    nc.appconfig_ex.calls.clear()
+    node = nc.files.add_file("notes.txt", b"one", "text/plain")
+    main.redact_file(nc, action_info(node, "file"))
+    key = batch.RECORD_KEY_PREFIX + str(node.info.fileid)
+    assert nc.appconfig_ex.calls == [("get_values", [key]), ("set_value", key)]
+
+
 def test_single_file_action_redacts_again_after_a_restored_version(monkeypatch):
     nc, _docs, _original = _redacted_once()
     nc.files.add_file("docs/a.txt", b"call Jane at 555-0200", "text/plain", last_modified=FakeFiles.ADDED_AT - datetime.timedelta(days=1))
@@ -784,6 +921,52 @@ def test_single_file_action_is_a_no_op_when_the_copy_is_fresh(monkeypatch):
     assert nc.notifications.created[-1] == ("A redacted copy of notes.txt is already up to date", "")
 
 
+def test_a_copy_of_another_user_does_not_pass_the_owners_stale_copy(monkeypatch):
+    """A single-file share: the sharee's copy lands in his root; it must not make the owner's old copy current."""
+    owner = FakeNc()
+    docs = owner.files.add_dir("docs")
+    owner.files.add_file("docs/notes.txt", b"one", "text/plain")
+    redact_folder(owner, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    edited = edit(owner, "docs/notes.txt", b"one edited", FakeFiles.UPLOADED_AT + datetime.timedelta(hours=1))
+    sharee = FakeNc()
+    shared = shared_file(owner, edited, sharee, "inbox/notes.txt")
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    main.redact_file(sharee, action_info(shared, "file"))
+    assert list(sharee.files.uploads) == ["inbox/notes (redacted).txt"]
+
+    owner.files.downloads.clear()
+    report = redact_folder(owner, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    # The owner's copy is of the content before the edit: she gets a new one, and the sharee's copy stays current.
+    assert [result.detail for result in report.redacted] == ["docs/notes (redacted 2).txt"]
+    assert owner.files.uploads["docs/notes (redacted 2).txt"] == fake_redact("one edited").encode()
+    main.redact_file(sharee, action_info(shared, "file"))
+    assert list(sharee.files.uploads) == ["inbox/notes (redacted).txt"]
+    assert sharee.notifications.created[-1] == ("A redacted copy of notes.txt is already up to date", "")
+
+
+def test_the_copies_of_two_users_of_one_shared_file_are_both_up_to_date(monkeypatch):
+    """Each user's action after the other's must not write a copy of a file that did not change."""
+    owner = FakeNc()
+    docs = owner.files.add_dir("docs")
+    original = owner.files.add_file("docs/notes.txt", b"one", "text/plain")
+    sharee = FakeNc()
+    shared = shared_file(owner, original, sharee, "notes.txt")
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    for _round in (1, 2):
+        redact_folder(owner, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+        main.redact_file(sharee, action_info(shared, "file"))
+    assert list(owner.files.uploads) == ["docs/notes (redacted).txt"]
+    assert list(sharee.files.uploads) == ["notes (redacted).txt"]
+    assert sharee.notifications.created[-1] == ("A redacted copy of notes.txt is already up to date", "")
+    # After an edit both need a new copy, and both get one.
+    edit(owner, "docs/notes.txt", b"one edited")
+    shared = shared_file(owner, owner.files.nodes["docs/notes.txt"], sharee, "notes.txt")
+    redact_folder(owner, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    main.redact_file(sharee, action_info(shared, "file"))
+    assert sorted(owner.files.uploads) == ["docs/notes (redacted 2).txt", "docs/notes (redacted).txt"]
+    assert sorted(sharee.files.uploads) == ["notes (redacted 2).txt", "notes (redacted).txt"]
+
+
 def test_a_single_file_action_decides_on_the_file_as_it_is_in_the_listing(monkeypatch):
     """The node an action started with can be older than the listing made for the check.
 
@@ -801,9 +984,173 @@ def test_a_single_file_action_decides_on_the_file_as_it_is_in_the_listing(monkey
     }
 
 
+def test_an_original_moved_next_to_an_older_copy_is_redacted_again():
+    """A move keeps the file id and the etag; the record names a copy that is not in the new folder."""
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs")
+    other = nc.files.add_dir("other")
+    original = nc.files.add_file("docs/notes.txt", b"new", "text/plain")
+    redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    nc.files.add_file("other/notes (redacted).txt", b"the copy of an older notes.txt", "text/plain", FakeFiles.ADDED_AT)
+    moved = FsNode(
+        "files/admin/other/notes.txt",
+        fileid=original.info.fileid,
+        file_id=original.file_id,
+        mimetype="text/plain",
+        size=3,
+        content_length=3,
+        last_modified=original.info.last_modified,
+        etag=original.etag,
+    )
+    del nc.files.nodes["docs/notes.txt"]
+    nc.files.nodes["other/notes.txt"] = moved
+    nc.files.contents["other/notes.txt"] = b"new"
+    nc.files.downloads.clear()
+
+    report = redact_folder(nc, other, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert [result.detail for result in report.redacted] == ["other/notes (redacted 2).txt"]
+    assert nc.files.downloads == ["other/notes.txt"]
+    assert nc.files.contents["other/notes (redacted).txt"] == b"the copy of an older notes.txt"
+
+
+def test_an_original_moved_with_its_copy_stays_up_to_date():
+    """The record names the copy by its file id, which a move keeps: a moved folder is not redacted twice."""
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs")
+    original = nc.files.add_file("docs/notes.txt", b"one", "text/plain")
+    redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    copy = nc.files.nodes["docs/notes (redacted).txt"]
+    moved = nc.files.add_dir("archive")
+    for node, path in ((original, "archive/notes.txt"), (copy, "archive/notes (redacted).txt")):
+        nc.files.nodes[path] = FsNode(
+            f"files/admin/{path}",
+            fileid=node.info.fileid,
+            file_id=node.file_id,
+            mimetype=node.info.mimetype,
+            size=node.info.size,
+            content_length=node.info.size,
+            last_modified=node.info.last_modified,
+            etag=node.etag,
+        )
+        nc.files.contents[path] = nc.files.contents[node.user_path]
+        del nc.files.nodes[node.user_path]
+    assert moved is not None and copy.file_id
+    nc.files.downloads.clear()
+    for _run in (1, 2):
+        report = redact_folder(nc, moved, redact=_never_called, max_bytes=NO_LIMIT)
+        assert [result.detail for result in report.skipped] == [
+            "a redacted copy is never redacted again",
+            "a redacted copy is already up to date",
+        ]
+    assert nc.files.downloads == [] and list(nc.files.uploads) == ["docs/notes (redacted).txt"]  # the first run's only
+
+
+def test_a_hand_made_copy_in_the_place_of_the_copy_is_redacted_again():
+    """A file that merely carries the name of the copy is not the copy: it has no record."""
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs")
+    original = nc.files.add_file("docs/notes.txt", b"one", "text/plain")
+    redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    del nc.files.nodes["docs/notes (redacted).txt"]
+    hand_made = nc.files.add_file("docs/notes (redacted).txt", b"written by hand", "text/plain", FakeFiles.UPLOADED_AT)
+    assert original.etag_unquoted == nc.files.nodes["docs/notes.txt"].etag_unquoted  # the original did not change
+    nc.files.downloads.clear()
+
+    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert [result.detail for result in report.redacted] == ["docs/notes (redacted 2).txt"]
+    assert nc.files.contents["docs/notes (redacted).txt"] == b"written by hand" and hand_made.file_id
+
+
+def test_the_record_names_the_copies_made_at_the_etag():
+    """A copy that is made joins the record when its etag is the one remembered; another etag starts a new record."""
+    nc, docs, original = _redacted_once()
+    first = nc.files.nodes["docs/a (redacted).txt"]
+    assert json.loads(nc.appconfig_ex.values[batch.RECORD_KEY_PREFIX + str(original.info.fileid)]) == {
+        "etag": original.etag_unquoted,
+        "copies": [first.file_id],
+    }
+    del nc.files.nodes["docs/a (redacted).txt"]
+    redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    second = nc.files.nodes["docs/a (redacted).txt"]
+    assert second.file_id != first.file_id
+    assert json.loads(nc.appconfig_ex.values[batch.RECORD_KEY_PREFIX + str(original.info.fileid)]) == {
+        "etag": original.etag_unquoted,
+        "copies": [first.file_id, second.file_id],
+    }
+    edit(nc, "docs/a.txt", b"one edited")
+    redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    [value] = nc.appconfig_ex.values.values()
+    assert json.loads(value) == {
+        "etag": nc.files.nodes["docs/a.txt"].etag_unquoted,
+        "copies": [nc.files.nodes["docs/a (redacted 2).txt"].file_id],
+    }
+
+
+def test_a_record_that_cannot_be_read_does_not_count():
+    """A record of another shape, as one of an older version of the app, makes the file neither fresh nor fail."""
+    nc, docs, original = _redacted_once()
+    nc.appconfig_ex.values[batch.RECORD_KEY_PREFIX + str(original.info.fileid)] = original.etag_unquoted
+    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert [result.detail for result in report.redacted] == ["docs/a (redacted 2).txt"] and report.failed == []
+    assert json.loads(nc.appconfig_ex.values[batch.RECORD_KEY_PREFIX + str(original.info.fileid)])["etag"] == (
+        original.etag_unquoted
+    )
+
+
 class UnwritableRecords(FakeAppConfig):
     """``nc.appconfig_ex`` whose every write fails, as when Nextcloud cannot be reached for that one request."""
 
     def set_value(self, key, value, sensitive=None) -> None:
         self.calls.append(("set_value", key))
         raise NextcloudException(503, "Server error")
+
+
+def test_a_failed_record_does_not_make_a_saved_copy_a_failure(caplog):
+    """The copy is saved and right; only the next action cannot tell that it is current. The log says so."""
+    nc, docs = build_folder_tree([("docs/a.txt", b"one", "text/plain")])
+    store = nc.appconfig_ex
+    nc.appconfig_ex = UnwritableRecords()
+    with caplog.at_level(logging.WARNING, logger="batch"):
+        report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert [result.detail for result in report.redacted] == ["docs/a (redacted).txt"] and report.failed == []
+    assert list(nc.files.uploads) == ["docs/a (redacted).txt"]
+    assert caplog.record_tuples == [
+        (
+            "batch",
+            logging.WARNING,
+            "Saved the redacted copy docs/a (redacted).txt of docs/a.txt, but could not record "
+            "the content it was made from ([503] Server error): the next action on the file writes another copy",
+        ),
+    ]
+    # The copy has no record, so the next run writes one numbered copy; from then on the file is up to date.
+    nc.appconfig_ex = store
+    redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert sorted(nc.files.uploads) == ["docs/a (redacted 2).txt", "docs/a (redacted).txt"]
+    nc.files.downloads.clear()
+    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert nc.files.downloads == []
+    assert [result.detail for result in report.skipped].count("a redacted copy is already up to date") == 1
+
+
+def test_an_upload_that_fails_writes_no_record():
+    """A record without its copy would make a file up to date that has no current copy."""
+    nc, docs = build_folder_tree([("docs/a.txt", b"one", "text/plain")])
+
+    def failing_upload(path, content):
+        raise NextcloudException(507, "Insufficient Storage")
+
+    nc.files.upload = failing_upload
+    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
+    assert [result.detail for result in report.failed] == ["[507] Insufficient Storage"]
+    assert not any(method == "set_value" for method, _what in nc.appconfig_ex.calls)
+
+
+def test_the_single_file_action_says_saved_when_only_the_record_failed(monkeypatch):
+    nc = FakeNc()
+    node = nc.files.add_file("notes.txt", b"one", "text/plain")
+    nc.appconfig_ex = UnwritableRecords()
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    main.redact_file(nc, action_info(node, "file"))
+    assert list(nc.files.uploads) == ["notes (redacted).txt"]
+    assert nc.notifications.created == [("Redacted copy of notes.txt saved as notes (redacted).txt", "")]
+    assert nc.logs == []
