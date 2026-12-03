@@ -435,18 +435,24 @@ def redact_files(user_id: str, files: list[ActionFileInfo]) -> None:
     nc.set_user(user_id)
     log_at_nextcloud_level(nc)  # the capabilities of the user are fetched by set_user; this costs no request
     running = _claim_nodes(user_id, {file_info.fileId for file_info in files})
-    todo = [file_info for file_info in files if file_info.fileId not in running]
-    if running:
-        notify_actions_running(nc, [file_info for file_info in files if file_info.fileId in running])
+    # A selection that names a node twice counts it once, dropped or redacted.
+    dropped = {file_info.fileId: file_info for file_info in files if file_info.fileId in running}
+    todo = {file_info.fileId: file_info for file_info in files if file_info.fileId not in running}
+    if dropped:
+        notify_actions_running(nc, list(dropped.values()))
+    # Each claim is given back once, by the request that made it: once a file's action released its claim it is not
+    # released again at the end, as another request may hold the claim since.
+    held = set(todo)
     try:
-        for file_info in todo:
+        for file_id, file_info in todo.items():
             # AppAPI's Files payload reports directories as "folder" (current files plugin)
             # or "dir" (older payloads); both dispatch to the folder action.
             redact = redact_folder_action if file_info.fileType.lower() in ("dir", "folder") else redact_file
             redact(nc, file_info)
-            _release_nodes(user_id, [file_info.fileId])
+            _release_nodes(user_id, [file_id])
+            held.remove(file_id)
     finally:
-        _release_nodes(user_id, [file_info.fileId for file_info in todo])
+        _release_nodes(user_id, held)
 
 
 @APP.post(REDACT_FILE_ACTION_HANDLER)
