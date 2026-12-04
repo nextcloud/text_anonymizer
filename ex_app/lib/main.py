@@ -54,7 +54,7 @@ from nc_py_api.files import ActionFileInfo, ActionFileInfoEx, FsNode
 
 LOGGER = logging.getLogger(__name__)
 
-# Optional language selector shared by both task types; English is the default.
+# Optional language selector shared by all task types; English is the default.
 LANGUAGE_INPUT = ShapeDescriptor(
     name="language",
     description="Language of the text",
@@ -324,6 +324,9 @@ CONTAINS_PII_PROVIDER = TaskProcessingProvider(
     id=CONTAINS_PII_TASK_TYPE.id,
     name="TextAnonymizer PII Classifier",
     task_type=CONTAINS_PII_TASK_TYPE.id,
+    optional_input_shape=[LANGUAGE_INPUT],
+    optional_input_shape_enum_values=LANGUAGE_ENUM_VALUES,
+    optional_input_shape_defaults=LANGUAGE_DEFAULTS,
 )
 
 
@@ -341,7 +344,13 @@ def handle_detect_pii(task_input: dict[str, Any], on_progress=None) -> dict[str,
 
 
 def handle_contains_pii(task_input: dict[str, Any], on_progress=None) -> dict[str, str]:
-    return {"contains_pii": "true" if contains_pii(task_input["input"], on_progress=on_progress) else "false"}
+    return {
+        "contains_pii": (
+            "true"
+            if contains_pii(task_input["input"], language=_task_language(task_input), on_progress=on_progress)
+            else "false"
+        )
+    }
 
 
 def handle_redact_pii(task_input: dict[str, Any], on_progress=None) -> dict[str, str]:

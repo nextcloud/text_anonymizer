@@ -65,6 +65,30 @@ def test_redact_task_forwards_the_language_input_in_the_reversible_mode(monkeypa
     assert output == {"output": "Anna Müller wohnt in Berlin.", "mapping": "{}"}
 
 
+def test_contains_task_forwards_the_language_input(monkeypatch) -> None:
+    analyzer = _recording_analyzer(monkeypatch)
+    main.TASK_HANDLERS["text_anonymizer:contains_pii"]({"input": "Anna Müller wohnt in Berlin.", "language": "de"})
+    assert analyzer.languages == ["de"]
+
+
+def test_contains_task_defaults_to_english_without_a_language(monkeypatch) -> None:
+    analyzer = _recording_analyzer(monkeypatch)
+    output = main.TASK_HANDLERS["text_anonymizer:contains_pii"]({"input": "Nothing to see."})
+    assert analyzer.languages == ["en"]
+    assert output == {"contains_pii": "false"}
+
+
+def test_every_task_type_offers_the_language_input() -> None:
+    """Every task type declares the selector.
+
+    Nextcloud drops an input a provider does not declare, so without it a task cannot be given a language.
+    """
+    for provider, _ in main.TASK_PROCESSING_PROVIDERS:
+        assert "language" in [descriptor.name for descriptor in provider.optional_input_shape]
+        assert provider.optional_input_shape_enum_values["language"] == main.LANGUAGE_ENUM_VALUES["language"]
+        assert provider.optional_input_shape_defaults["language"] == "en"
+
+
 def test_unsupported_task_language_falls_back_to_english(monkeypatch) -> None:
     analyzer = _recording_analyzer(monkeypatch)
     monkeypatch.setattr(analyzer, "supported_languages", ["en"])
