@@ -5,11 +5,18 @@
 
 import datetime
 import posixpath
+import re
+from pathlib import Path
+
 import pytest
 from nc_py_api import NextcloudException
 from nc_py_api.files import ActionFileInfo, FsNode
 import batch
 import main
+from batch import (
+    DEFAULT_MAX_FILE_BYTES,
+    MAX_FILE_BYTES_ENV,
+)
 NO_LIMIT = 10**9
 
 
@@ -170,6 +177,14 @@ def action_info(node: FsNode, file_type: str) -> ActionFileInfo:
         mtime=0,
         userId="admin",
     )
+
+
+def test_setting_description_names_the_default_of_the_code():
+    """The description the admin reads names the default the code falls back to, in bytes and in MiB."""
+    info_xml = (Path(__file__).resolve().parents[1] / "appinfo" / "info.xml").read_text(encoding="utf-8")
+    description = re.search(rf"<name>{MAX_FILE_BYTES_ENV}</name>.*?<description>(.*?)</description>", info_xml, re.DOTALL)
+    assert description is not None, "the setting is not declared in appinfo/info.xml"
+    assert f"Default: {DEFAULT_MAX_FILE_BYTES} ({DEFAULT_MAX_FILE_BYTES // (1024 * 1024)} MiB)" in description.group(1)
 
 
 def test_path_exists():
