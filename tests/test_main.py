@@ -473,6 +473,7 @@ def test_enabled_handler_registers_features(events):
         (call.args[0], call.args[1], call.args[2], call.kwargs["mime"], call.kwargs["order"]) for call in actions
     ] == [
         ("redact_pii_file", "Redact text", "/redact_file", "text/", 31),
+        ("redact_pii_folder", "Redact all text files", "/redact_file", "dir", 31),
         ("pseudonymize_pii_file", "Pseudonymize text", "/pseudonymize_file", "text/", 32),
     ]
     assert main.APP_ENABLED.is_set()
@@ -492,6 +493,7 @@ def test_enabled_handler_unregisters_features(events):
     ]
     assert [call.args[0] for call in nc.ui.files_dropdown_menu.unregister.call_args_list] == [
         "redact_pii_file",
+        "redact_pii_folder",
         "pseudonymize_pii_file",
     ]
     assert not main.APP_ENABLED.is_set()
