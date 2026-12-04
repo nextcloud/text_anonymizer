@@ -3,12 +3,15 @@
 
 """Redacted copies of text files: the size limit, the name of the copy and what is remembered about a copy."""
 
+import json
 import logging
 import os
 import posixpath
 import re
 import threading
 from collections.abc import Callable, Iterable
+from contextlib import suppress
+from dataclasses import dataclass
 
 from nc_py_api import NextcloudApp, NextcloudException
 from nc_py_api.files import FsNode
@@ -21,8 +24,9 @@ MAX_FILE_BYTES_ENV = "TEXT_ANONYMIZER_MAX_FILE_BYTES"
 
 REDACTED_SUFFIX_RE = re.compile(r" \(redacted(?: \d+)?\)$")
 
-# Every redacted copy remembers the etag its original had when the copy was made, in the key/value store of the
-# ExApp in Nextcloud (``nc.appconfig_ex``): one record per original, under ``RECORD_KEY_PREFIX`` and its file id.
+# Every original remembers the etag it had when its redacted copies were made and which files those copies are, in the
+# key/value store of the ExApp in Nextcloud (``nc.appconfig_ex``): one record per original, under
+# ``RECORD_KEY_PREFIX`` and its file id.
 RECORD_KEY_PREFIX = "redacted_copy_etag/"
 RECORDS_PER_REQUEST = 200
 
@@ -139,45 +143,73 @@ def redacted_copies_by_original(nodes: Iterable[FsNode]) -> dict[str, list[FsNod
     return copies
 
 
-def recorded_etags(nc: NextcloudApp, file_ids: Iterable[int]) -> dict[int, str]:
-    """The etags remembered for the originals ``file_ids``, by file id; an original without a record is left out."""
-    keys = [RECORD_KEY_PREFIX + str(file_id) for file_id in file_ids]
-    recorded: dict[int, str] = {}
+@dataclass(frozen=True)
+class CopyRecord:
+    """What is remembered about the redacted copies of one original."""
+
+    etag: str
+    """The etag the original had when its copies were made."""
+    copy_ids: tuple[str, ...]
+    """The full file ids (``FsNode.file_id``) of the copies made at that etag, wherever they are."""
+
+
+def record_key(node: FsNode) -> str:
+    return RECORD_KEY_PREFIX + str(node.info.fileid)
+
+
+def copy_records(nc: NextcloudApp, nodes: Iterable[FsNode]) -> dict[int, CopyRecord]:
+    """The records of ``nodes``, by file id; a file without a record, or with one that cannot be read, is left out."""
+    keys = [record_key(node) for node in nodes]
+    records: dict[int, CopyRecord] = {}
     for start in range(0, len(keys), RECORDS_PER_REQUEST):
         for record in nc.appconfig_ex.get_values(keys[start : start + RECORDS_PER_REQUEST]):
-            recorded[int(record.key[len(RECORD_KEY_PREFIX) :])] = record.value
-    return recorded
+            with suppress(ValueError, KeyError, TypeError):
+                data = json.loads(record.value)
+                records[int(record.key[len(RECORD_KEY_PREFIX) :])] = CopyRecord(
+                    data["etag"], tuple(str(copy_id) for copy_id in data["copies"])
+                )
+    return records
 
 
-def redacted_copy_is_fresh(nc: NextcloudApp, node: FsNode) -> bool:
+def remember_copy(nc: NextcloudApp, node: FsNode, copy: FsNode, record: CopyRecord | None) -> None:
+    """Remember ``copy`` as made from the content ``node`` has now, next to the copies made at that etag already."""
+    made = record.copy_ids if record is not None and record.etag == node.etag_unquoted else ()
+    value = json.dumps({"etag": node.etag_unquoted, "copies": [*made, copy.file_id]})
+    nc.appconfig_ex.set_value(record_key(node), value)
+
+
+def redacted_copy_is_fresh(node: FsNode, copies: dict[str, list[FsNode]], record: CopyRecord | None) -> bool:
     """Whether ``node`` is already redacted and up to date, so an action on it is a no-op.
 
-    A redacted copy is never redacted again, whatever its age. A regular file is fresh when a redacted copy of
-    it exists and the etag remembered for it is the etag it has now, i.e. when a copy was made from the content
-    the file still has. The modification time cannot tell that: a restored version or a file that a sync client
-    uploaded with its old local timestamp changes the content and leaves the file no newer than its copy.
+    A redacted copy is never redacted again, whatever its age. A regular file is fresh when one of the redacted copies
+    of it in ``copies`` (the index of the listing of its folder, see ``redacted_copies_by_original``) is among those
+    that ``record`` names, i.e. a copy the app made, and ``record`` carries the etag the file has now, i.e. a copy
+    was made from the content the file still has. The modification time cannot tell that: a restored version or a
+    file that a sync client uploaded with its old local timestamp changes the content and leaves the file no newer
+    than its copy. ``record`` is what ``copy_records`` returned for the file; ``None`` when nothing is remembered.
     """
     if is_redacted_copy(node.user_path):
         return True
-    copies = redacted_copies_by_original(nc.files.listdir(posixpath.dirname(node.user_path)))
-    if not copies.get(node.user_path):
+    if record is None or not node.etag_unquoted or record.etag != node.etag_unquoted:
         return False
-    recorded = recorded_etags(nc, [node.info.fileid])
-    return bool(node.etag_unquoted) and recorded.get(node.info.fileid) == node.etag_unquoted
+    return any(copy.file_id in record.copy_ids for copy in copies.get(node.user_path, []))
 
 
 def redact_file_copy(nc: NextcloudApp, node: FsNode, redact: RedactFn) -> str | None:
     """Write a redacted copy of ``node`` next to the original and return the copy's path.
 
-    Returns ``None`` when a copy is up to date by then. The name of the copy is chosen after the analysis and while
-    ``COPY_LOCK`` is held, until the copy is written.
+    Returns ``None`` when a copy is up to date by then. The check runs against a new listing and a new record,
+    because another action may have written the copy since ``node`` was found. The name of the copy is chosen
+    after the analysis and while ``COPY_LOCK`` is held, until the copy is written.
     """
-    if redacted_copy_is_fresh(nc, node):
+    copies = redacted_copies_by_original(nc.files.listdir(posixpath.dirname(node.user_path)))
+    record = copy_records(nc, [node]).get(node.info.fileid)
+    if redacted_copy_is_fresh(node, copies, record):
         return None
     text = download_text(nc, node)
     redacted = redact(text)
     with COPY_LOCK:
         copy_path = redacted_copy_path(nc, node.user_path)
-        nc.files.upload(copy_path, redacted)
-    nc.appconfig_ex.set_value(RECORD_KEY_PREFIX + str(node.info.fileid), node.etag_unquoted)
+        copy = nc.files.upload(copy_path, redacted)
+    remember_copy(nc, node, copy, record)
     return copy_path

@@ -49,24 +49,36 @@ class FakeFiles:
 
     def add_dir(self, user_path: str) -> FsNode:
         dir_path = user_path.rstrip("/") + "/"
-        node = FsNode(f"files/admin/{dir_path}", fileid=self._next_id, mimetype="httpd/unix-directory")
+        node = FsNode(
+            f"files/admin/{dir_path}",
+            fileid=self._next_id,
+            file_id=self._full_id(self._next_id),
+            mimetype="httpd/unix-directory",
+        )
         self._next_id += 1
         self.nodes[dir_path] = node
         return node
 
+    def _full_id(self, file_id: int) -> str:
+        """The full file id (``oc:id``) of a file: its id and the id of the storage, as a server gives it."""
+        return f"{file_id:08d}ocinstance"
+
     def add_file(self, user_path: str, content: bytes, mimetype: str, last_modified=None, etag=None) -> FsNode:
-        """Add a file; every node gets its own etag, as a storage gives a new one to every write."""
+        """Add a file, or write into one that exists: a new etag either way; a file that exists keeps its file ids."""
         self._next_etag += 1
+        existing = self.nodes.get(user_path)
         node = FsNode(
             f"files/admin/{user_path}",
-            fileid=self._next_id,
+            fileid=existing.info.fileid if existing else self._next_id,
+            file_id=existing.file_id if existing else self._full_id(self._next_id),
             mimetype=mimetype,
             size=len(content),
             content_length=len(content),
             last_modified=last_modified or self.ADDED_AT,
             etag=etag or f'"e{self._next_etag}"',
         )
-        self._next_id += 1
+        if existing is None:
+            self._next_id += 1
         self.nodes[user_path] = node
         self.contents[user_path] = content
         return node
@@ -364,9 +376,12 @@ def test_redact_file_runs_twice_on_one_file_writes_one_copy_and_tells_the_second
         ("Redacted copy of notes.txt saved as notes (redacted).txt", ""),
         ("A redacted copy of notes.txt is already up to date", ""),
     ]
-def remember(nc: FakeNc, node: FsNode) -> None:
-    """Remember for ``node`` the etag it has now, as the redaction of a copy of it does."""
-    nc.appconfig_ex.values[batch.RECORD_KEY_PREFIX + str(node.info.fileid)] = node.etag_unquoted
+def remember(nc: FakeNc, original: FsNode, *copies: FsNode) -> None:
+    """Remember ``copies`` as made from the content ``original`` has now, as the app does when it writes them."""
+    record = None
+    for copy in copies:
+        batch.remember_copy(nc, original, copy, record)
+        record = batch.copy_records(nc, [original])[original.info.fileid]
 
 
 def _copies_tree():
@@ -381,8 +396,16 @@ def _copies_tree():
             ("docs/a (redacted 2).txt", b"current copy", "text/plain", current_at),
         ]
     )
-    remember(nc, nc.files.nodes["docs/a.txt"])
+    remember(nc, nc.files.nodes["docs/a.txt"], nc.files.nodes["docs/a (redacted 2).txt"])
     return nc, docs
+
+
+def edit(nc: FakeNc, user_path: str, content: bytes, last_modified=None) -> FsNode:
+    """The file at ``user_path`` is written: a new etag and the same file id, as every write does.
+
+    See ``FakeFiles.add_file``: a double keeps the file ids of a file it is written into.
+    """
+    return nc.files.add_file(user_path, content, "text/plain", last_modified)
 
 
 def test_single_file_action_on_a_copy_says_that_it_is_one_and_writes_nothing(monkeypatch):
