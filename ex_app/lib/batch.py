@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Redacted copies of text files: the size limit, the name of the copy and what is remembered about a copy."""
+"""Folder-level batch redaction: recursive text file collection, size and MIME guards, per-file results."""
 
 import functools
 import json
@@ -10,14 +10,21 @@ import os
 import posixpath
 import re
 import threading
-from collections.abc import Callable, Iterable
-from contextlib import suppress
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 
+from anonymizer import redact_text
 from nc_py_api import NextcloudApp, NextcloudException
 from nc_py_api.files import FsNode
+from niquests import RequestException
 
 LOGGER = logging.getLogger(__name__)
+
+# What a request to Nextcloud raises when it fails. nc_py_api raises a NextcloudException for an error status and
+# for the read timeout of an OCS request; every other failure comes from its HTTP client as it is, such as a
+# refused or broken connection, a protocol error or the timeout of a WebDAV request.
+REQUEST_ERRORS = (NextcloudException, RequestException)
 
 # Redacting a file of this size takes minutes and would monopolize the worker, so larger files are skipped.
 DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MiB
@@ -31,12 +38,30 @@ REDACTED_SUFFIX_RE = re.compile(r" \(redacted(?: \d+)?\)$")
 RECORD_KEY_PREFIX = "redacted_copy_etag/"
 RECORDS_PER_REQUEST = 200
 
+# Structured-text types are accepted beyond text/* so exports such as JSON and YAML are covered too.
+TEXT_MIMES = frozenset(
+    {
+        "application/ecmascript",
+        "application/javascript",
+        "application/json",
+        "application/toml",
+        "application/x-sh",
+        "application/x-shellscript",
+        "application/x-yaml",
+        "application/xml",
+        "application/yaml",
+    }
+)
+TEXT_MIME_SUFFIXES = ("+json", "+xml", "+yaml", "+yml")
+# An SVG ends in "+xml" but is a drawing: redaction would rewrite its namespace URL and path data.
+NON_TEXT_MIMES = frozenset({"image/svg+xml"})
+
 RedactFn = Callable[[str], str]
+ProgressCallback = Callable[[int, int, str], None]
 
-
-# Held from choosing the name of a copy until it is written: two file actions running at the same time in this
-# process thus never write the same copy. The analysis runs outside of it.
-COPY_LOCK = threading.Lock()
+STATUS_REDACTED = "redacted"
+STATUS_FAILED = "failed"
+STATUS_SKIPPED = "skipped"
 
 
 @functools.cache
@@ -94,6 +119,14 @@ def download_text(nc: NextcloudApp, node: FsNode) -> str:
         raise NotUtf8Error(f"{node.user_path}: {e}") from e
 
 
+def is_text_mime(mimetype: str) -> bool:
+    """Whether a DAV-reported MIME type holds redactable text (text/* plus structured-text types)."""
+    mime = (mimetype or "").lower()
+    if mime in NON_TEXT_MIMES:
+        return False
+    return mime.startswith("text/") or mime in TEXT_MIMES or mime.endswith(TEXT_MIME_SUFFIXES)
+
+
 def path_exists(nc: NextcloudApp, user_path: str) -> bool:
     try:
         nc.files.by_path(user_path)
@@ -118,18 +151,23 @@ def canonical_redacted_copy_path(user_path: str) -> str:
     return _redacted_copy_path(user_path, " (redacted)")
 
 
+def _free_copy_path(user_path: str, taken: Callable[[str], bool]) -> str:
+    """The first candidate path for the redacted copy of ``user_path`` that ``taken`` does not report as taken."""
+    candidate = canonical_redacted_copy_path(user_path)
+    counter = 2
+    while taken(candidate):
+        candidate = _redacted_copy_path(user_path, f" (redacted {counter})")
+        counter += 1
+    return candidate
+
+
 def redacted_copy_path(nc: NextcloudApp, user_path: str) -> str:
     """Return a free path next to ``user_path`` for the redacted copy, e.g. ``notes (redacted).txt``.
 
     A taken candidate is numbered: an original that is redacted again while ``notes (redacted).txt``
     exists gets ``notes (redacted 2).txt``.
     """
-    candidate = canonical_redacted_copy_path(user_path)
-    counter = 2
-    while path_exists(nc, candidate):
-        candidate = _redacted_copy_path(user_path, f" (redacted {counter})")
-        counter += 1
-    return candidate
+    return _free_copy_path(user_path, lambda candidate: path_exists(nc, candidate))
 
 
 def _original_path(user_path: str) -> str:
@@ -203,53 +241,242 @@ def redacted_copy_is_fresh(node: FsNode, copies: dict[str, list[FsNode]], record
     return any(copy.file_id in record.copy_ids for copy in copies.get(node.user_path, []))
 
 
+@dataclass
+class FileResult:
+    node: FsNode
+    status: str
+    detail: str = ""
+    """Copy path for redacted files, skip reason or error message otherwise."""
+
+
+@dataclass
+class BatchReport:
+    folder_name: str
+    results: list[FileResult] = field(default_factory=list)
+    """Subfolders that could not be listed; their files are not part of the results."""
+    unreadable_folders: list[FsNode] = field(default_factory=list)
+
+    def _with_status(self, status: str) -> list[FileResult]:
+        return [result for result in self.results if result.status == status]
+
+    @property
+    def redacted(self) -> list[FileResult]:
+        return self._with_status(STATUS_REDACTED)
+
+    @property
+    def failed(self) -> list[FileResult]:
+        return self._with_status(STATUS_FAILED)
+
+    @property
+    def skipped(self) -> list[FileResult]:
+        return self._with_status(STATUS_SKIPPED)
+
+    @property
+    def processed_count(self) -> int:
+        return len(self.redacted) + len(self.failed)
+
+    @property
+    def found_any(self) -> bool:
+        return bool(self.results or self.unreadable_folders)
+
+
+def oversize_result(node: FsNode, reason: str) -> FileResult:
+    """The result for a file over the limit, and the warning in the log that names it."""
+    LOGGER.warning("Skipped %s: %s", node.user_path, reason)
+    return FileResult(node, STATUS_SKIPPED, reason)
+
+
+def collect_text_files(
+    nc: NextcloudApp, folder: FsNode, max_bytes: int
+) -> tuple[list[FsNode], list[FileResult], dict[str, list[FsNode]], list[FsNode]]:
+    """Recursively collect text files under ``folder`` as ``(processable, oversize-skipped, redacted-copies, unreadable)``.
+
+    Non-text files are ignored outright; text files over ``max_bytes`` are reported so each can be warned about.
+    ``redacted-copies`` holds every redacted copy found, keyed by the path of its original. ``unreadable`` holds the
+    subfolders that could not be listed; their files are left out. An error on ``folder`` itself propagates.
+    """
+    files: list[FsNode] = []
+    oversize: list[FileResult] = []
+    copies: dict[str, list[FsNode]] = {}
+    unreadable: list[FsNode] = []
+    folders = [folder]
+    while folders:
+        current = folders.pop()
+        try:
+            nodes = nc.files.listdir(current)
+        except REQUEST_ERRORS as e:
+            if current is folder:
+                raise
+            LOGGER.warning("Skipped %s: the folder could not be listed (%s)", current.user_path, e)
+            unreadable.append(current)
+            continue
+        for original, found in redacted_copies_by_original(nodes).items():
+            copies.setdefault(original, []).extend(found)
+        for node in nodes:
+            if node.is_dir:
+                folders.append(node)
+            elif is_text_mime(node.info.mimetype):
+                reason = oversize_detail(node.info.size, max_bytes)
+                if reason is None:
+                    files.append(node)
+                else:
+                    oversize.append(oversize_result(node, reason))
+    files.sort(key=lambda node: node.user_path)
+    oversize.sort(key=lambda result: result.node.user_path)
+    return files, oversize, copies, unreadable
+
+
+# An original is redacted while the lock of its file id is held, so that two actions on the same file, such as
+# a folder run and a file action on a file of that folder, never write the same copy. The locks live in this
+# process only: they cover the actions that run in the threads of one ExApp process.
+_FILE_LOCKS: dict[int, tuple[threading.Lock, int]] = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _file_lock(file_id: int) -> Iterator[None]:
+    """Hold the lock of the file while the block runs; the lock goes once its last holder and waiter are gone."""
+    with _FILE_LOCKS_GUARD:
+        lock, users = _FILE_LOCKS.get(file_id, (threading.Lock(), 0))
+        _FILE_LOCKS[file_id] = (lock, users + 1)
+    try:
+        with lock:
+            yield
+    finally:
+        with _FILE_LOCKS_GUARD:
+            lock, users = _FILE_LOCKS[file_id]
+            if users == 1:
+                del _FILE_LOCKS[file_id]
+            else:
+                _FILE_LOCKS[file_id] = (lock, users - 1)
+
+
 def redact_file_copy(
     nc: NextcloudApp,
     node: FsNode,
     redact: RedactFn,
+    copies: dict[str, list[FsNode]] | None = None,
     max_bytes: int | None = None,
 ) -> str | None:
     """Write a redacted copy of ``node`` next to the original and return the copy's path.
 
-    Returns ``None`` when a copy is up to date by then. Everything that decides is read before the file is
-    downloaded, as another action on the file may have happened since ``node`` was found: the record as it is
-    now, which the new copy is added to, and the file itself, so that the record carries the etag of the content
-    that is copied. The folder is listed to find the copies of the file, and the file is taken from that listing.
-    The name of the copy is chosen after the analysis and while ``COPY_LOCK`` is held, until the copy is written.
+    Returns ``None`` when a copy is up to date by then. Everything that decides is read under the lock of the
+    original, as another action on the file may have happened since ``node`` was found and while the lock was
+    waited for: the record as it is now, which the new copy is added to, and the file itself, so that the record
+    carries the etag of the content that is copied. Without ``copies`` the folder is listed to find the copies of
+    the file, and the file is taken from that listing. With ``copies``, the index of the listing that found
+    ``node`` (a folder run), the file is looked up again, and the folder is listed again only if a copy appeared
+    since, i.e. if the first free path is no longer the one that index announces.
 
     Raises ``OversizeFileError`` when the file is over ``max_bytes`` (the configured limit by default), as it was
-    given or as it is found in the listing: nothing is read then.
+    given or as it is found under the lock: nothing is read then.
     """
     reason = oversize_detail(node.info.size, max_bytes)
     if reason is not None:
         raise OversizeFileError(reason)
-    record = copy_records(nc, [node]).get(node.info.fileid)
-    nodes = nc.files.listdir(posixpath.dirname(node.user_path))
-    copies = redacted_copies_by_original(nodes)
-    node = next((found for found in nodes if found.info.fileid == node.info.fileid), node)
-    if redacted_copy_is_fresh(node, copies, record):
-        return None
-    # The file is looked up before its content is read: a change in between leaves the record older than the
-    # file, so the next action writes one more copy; looked up after, a copy of the older content would be
-    # taken for current.
-    reason = oversize_detail(node.info.size, max_bytes)
-    if reason is not None:
-        raise OversizeFileError(reason)
-    text = download_text(nc, node)
-    redacted = redact(text)
-    with COPY_LOCK:
-        copy_path = redacted_copy_path(nc, node.user_path)
-        copy = nc.files.upload(copy_path, redacted)
+    with _file_lock(node.info.fileid):
+        record = copy_records(nc, [node]).get(node.info.fileid)
+        if copies is None:
+            nodes = nc.files.listdir(posixpath.dirname(node.user_path))
+            copies = redacted_copies_by_original(nodes)
+            node = next((found for found in nodes if found.info.fileid == node.info.fileid), node)
+            if redacted_copy_is_fresh(node, copies, record):
+                return None
+            copy_path = redacted_copy_path(nc, node.user_path)
+        else:
+            # The listing of a folder run can be a while ago: the file as it is now decides whether a copy is up
+            # to date and which etag the new copy is recorded with.
+            node = nc.files.by_path(node.user_path)
+            copy_path = redacted_copy_path(nc, node.user_path)
+            taken = {copy.user_path for copy in copies.get(node.user_path, [])}
+            if copy_path != _free_copy_path(node.user_path, taken.__contains__):
+                # A copy appeared since the listing: decide again, on the folder as it is now.
+                copies = redacted_copies_by_original(nc.files.listdir(posixpath.dirname(node.user_path)))
+                if redacted_copy_is_fresh(node, copies, record):
+                    return None
+        # The file is looked up before its content is read: a change in between leaves the record older than the
+        # file, so the next action writes one more copy; looked up after, a copy of the older content would be
+        # taken for current.
+        reason = oversize_detail(node.info.size, max_bytes)
+        if reason is not None:
+            raise OversizeFileError(reason)
+        text = download_text(nc, node)
+        copy = nc.files.upload(copy_path, redact(text))
+        try:
+            remember_copy(nc, node, copy, record)
+        except Exception as e:
+            # The copy is saved and right; without its record the next action writes one more, as for any file
+            # without a record.
+            LOGGER.warning(
+                "Saved the redacted copy %s of %s, but could not record the content it was made from (%s): "
+                "the next action on the file writes another copy",
+                copy_path,
+                node.user_path,
+                e,
+            )
+        return copy_path
+
+
+def redact_folder(
+    nc: NextcloudApp,
+    folder: FsNode,
+    redact: RedactFn | None = None,
+    on_progress: ProgressCallback | None = None,
+    max_bytes: int | None = None,
+) -> BatchReport:
+    """Redact every text file under ``folder`` recursively, writing each copy next to its original.
+
+    Files are processed one at a time; a failing file is recorded and the run continues, so files redacted
+    before the failure keep their copies. A subfolder that cannot be listed is recorded too and its files are
+    left out. A redacted copy is skipped whatever its age, and a file is skipped too when a redacted copy of it was
+    made from the content it still has, i.e. while the etag remembered for the file is the one it has now, so a
+    repeated action on an unchanged folder is a no-op. A file over ``max_bytes`` is skipped and reported, at the
+    listing or, in case it grew since, when it is read. ``on_progress`` is called with ``(index, total, filename)``
+    before each file is processed.
+    """
+    if redact is None:
+        redact = redact_text
+    limit = max_file_bytes() if max_bytes is None else max_bytes
+    files, oversize, copies, unreadable = collect_text_files(nc, folder, limit)
+    report = BatchReport(folder_name=folder.name, results=oversize, unreadable_folders=unreadable)
+    # Every original needs its record, also one with no copy in this folder: another user may hold a current copy.
     try:
-        remember_copy(nc, node, copy, record)
-    except Exception as e:
-        # The copy is saved and right; without its record the next action writes one more, as for any file
-        # without a record.
+        records = copy_records(nc, [node for node in files if not is_redacted_copy(node.user_path)])
+    except REQUEST_ERRORS as e:
+        # Without the records a file with a copy can be neither redacted again nor taken for done.
         LOGGER.warning(
-            "Saved the redacted copy %s of %s, but could not record the content it was made from (%s): "
-            "the next action on the file writes another copy",
-            copy_path,
-            node.user_path,
+            "Could not read what is remembered about the files of %s (%s)",
+            folder.user_path,
             e,
+            exc_info=not isinstance(e, NextcloudException),
         )
-    return copy_path
+        records = {}
+        for node in files:
+            if node.user_path in copies and not is_redacted_copy(node.user_path):
+                LOGGER.warning("Failed to redact %s: %s", node.user_path, e)
+                report.results.append(FileResult(node, STATUS_FAILED, str(e) or e.__class__.__name__))
+        files = [node for node in files if node.user_path not in copies or is_redacted_copy(node.user_path)]
+    for index, node in enumerate(files, 1):
+        if on_progress is not None:
+            on_progress(index, len(files), node.name)
+        try:
+            if is_redacted_copy(node.user_path):
+                report.results.append(FileResult(node, STATUS_SKIPPED, "a redacted copy is never redacted again"))
+                continue
+            if redacted_copy_is_fresh(node, copies, records.get(node.info.fileid)):
+                report.results.append(FileResult(node, STATUS_SKIPPED, "a redacted copy is already up to date"))
+                continue
+            detail = redact_file_copy(nc, node, redact, copies, limit)
+        except OversizeFileError as e:
+            report.results.append(oversize_result(node, e.reason))
+        except NotUtf8Error:
+            report.results.append(FileResult(node, STATUS_FAILED, "not a UTF-8 encoded text file"))
+        except Exception as e:
+            LOGGER.exception("Failed to redact %s", node.user_path)
+            report.results.append(FileResult(node, STATUS_FAILED, str(e) or e.__class__.__name__))
+        else:
+            if detail is None:
+                report.results.append(FileResult(node, STATUS_SKIPPED, "a redacted copy is already up to date"))
+            else:
+                report.results.append(FileResult(node, STATUS_REDACTED, detail))
+    return report
