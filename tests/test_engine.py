@@ -12,6 +12,7 @@ installed, and they pin the engine to spaCy so that no network access happens ei
 import logging
 import threading
 import time
+from types import SimpleNamespace
 
 import anonymizer
 import pytest
@@ -186,7 +187,10 @@ def test_gliner_model_download_failure_falls_back_to_spacy(monkeypatch):
 
 
 def flaky_gliner(monkeypatch, permanent_error=None, on_success=None):
-    """Make the real GLiNERRecognizer fail its first download and succeed afterwards."""
+    """Make the load of the GLiNER model fail once and succeed afterwards.
+
+    The download that precedes the load in the retry is replaced by a no-op, so that no Hub is asked.
+    """
     from presidio_analyzer.predefined_recognizers.ner import gliner_recognizer
 
     attempts = []
@@ -202,6 +206,7 @@ def flaky_gliner(monkeypatch, permanent_error=None, on_success=None):
             return object()
 
     monkeypatch.setattr(gliner_recognizer, "GLiNER", FlakyGLiNER)
+    monkeypatch.setattr(anonymizer, "download_model", lambda on_progress: True)
     monkeypatch.setattr(anonymizer, "GLINER_RETRY_DELAYS", (0, 0))
     return attempts
 
@@ -281,6 +286,7 @@ def test_failing_retry_backs_off_and_keeps_the_first_error(monkeypatch):
             raise next(errors)
 
     monkeypatch.setattr(gliner_recognizer, "GLiNER", FailingGLiNER)
+    monkeypatch.setattr(anonymizer, "download_model", lambda on_progress: True)
     anonymizer._get_engines()
     assert anonymizer.engine_state() == (anonymizer.ENGINE_SPACY, "OSError: first failure")
 
@@ -289,6 +295,82 @@ def test_failing_retry_backs_off_and_keeps_the_first_error(monkeypatch):
     anonymizer._retry_gliner(anonymizer._ENGINES)
     assert anonymizer._NEXT_GLINER_ATTEMPT == (2800.0, 2)
     assert anonymizer.engine_state() == (anonymizer.ENGINE_SPACY, "OSError: first failure")
+
+
+class HubDownloads:
+    """snapshot_download stand-in: an empty storage, and a Hub whose download ends in a dropped connection.
+
+    Counts how many downloads run at the same time.
+    """
+
+    def __init__(self):
+        self.active = 0
+        self.most_at_once = 0
+        self.threads = []
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self._lock = threading.Lock()
+
+    def __call__(self, repo_id, **kwargs):
+        if kwargs.get("dry_run"):
+            return [SimpleNamespace(file_size=1_500_000)]
+        if kwargs.get("local_files_only"):
+            raise FileNotFoundError("Cannot find the requested files in the disk cache")
+        with self._lock:
+            self.active += 1
+            self.most_at_once = max(self.most_at_once, self.active)
+            self.threads.append(threading.current_thread().name)
+        self.started.set()
+        try:
+            self.release.wait(10)
+        finally:
+            with self._lock:
+                self.active -= 1
+        raise ConnectionError("the Hub dropped the connection")
+
+
+def test_the_retry_downloads_under_the_lock_of_the_init(monkeypatch, tmp_path):
+    """The retry and the init share one download: nothing is fetched while the init downloads.
+
+    The init runs ``download_model``, which holds the download lock. The retry used to load the model from
+    the Hub beside it, through the real GLiNERRecognizer.
+    """
+    import gliner.model
+    import huggingface_hub
+
+    downloads = HubDownloads()
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", downloads)
+    monkeypatch.setattr(gliner.model, "snapshot_download", downloads)
+    fake_models(monkeypatch)
+    monkeypatch.setattr(anonymizer, "model_cache_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(anonymizer, "GLINER_RETRY_DELAYS", (3600,))
+    failed = []
+
+    def init():
+        try:
+            anonymizer.download_model(lambda percent: None)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            failed.append(error)
+
+    threading.Thread(target=init, name="init").start()
+    assert downloads.started.wait(10)
+
+    # A request arrives while the init downloads: it gets the fallback, and the retry starts.
+    engines, _ = anonymizer._get_engines()
+    assert "SpacyRecognizer" in recognizer_names(engines)
+    wait_until(lambda: anonymizer._GLINER_RETRY_RUNNING)
+    try:
+        time.sleep(0.3)
+        assert downloads.most_at_once == 1
+        assert downloads.threads == ["init"]
+    finally:
+        downloads.release.set()
+    wait_until(lambda: not anonymizer._GLINER_RETRY_RUNNING)
+    assert len(failed) == 1
+    assert downloads.most_at_once == 1
+    # The retry fetched after the init, and its failure is the one that is scheduled.
+    assert downloads.threads[-1].endswith("(_retry_gliner)")
+    assert anonymizer.engine_state()[0] == anonymizer.ENGINE_SPACY
 
 
 @pytest.mark.parametrize(("storage", "expected"), [(None, None), ("/nc_app", "/nc_app")])
@@ -316,23 +398,32 @@ def test_gliner_model_is_loaded_from_the_persistent_storage(monkeypatch, storage
 def test_missing_model_is_fetched_in_the_background_at_once(monkeypatch):
     """A model that is not in the storage never holds a request up.
 
-    The load on the request path reads the storage only and fails there. The background retry then asks the
-    Hub without waiting for a further request or for the first delay, and the engines switch once it is done.
+    The load on the request path reads the storage only and fails there. The background retry then
+    downloads the model and loads it, without waiting for a further request or for the first delay, and
+    the engines switch once it is done.
     """
     from presidio_analyzer.predefined_recognizers.ner import gliner_recognizer
 
     fake_models(monkeypatch)
     loads = []
+    downloads = []
+
+    def download_model(on_progress):
+        downloads.append(True)
+        StorageOrHub.complete = True
 
     class StorageOrHub:
+        complete = False
+
         @staticmethod
         def from_pretrained(model_name, **kwargs):
             loads.append(kwargs.get("local_files_only"))
-            if kwargs.get("local_files_only"):
+            if not StorageOrHub.complete:
                 raise FileNotFoundError("the model is not in the storage")
             return object()
 
     monkeypatch.setattr(gliner_recognizer, "GLiNER", StorageOrHub)
+    monkeypatch.setattr(anonymizer, "download_model", download_model)
     monkeypatch.setattr(anonymizer, "GLINER_RETRY_DELAYS", (3600,))
     analyzer, _ = anonymizer._get_engines()
 
@@ -342,7 +433,9 @@ def test_missing_model_is_fetched_in_the_background_at_once(monkeypatch):
     )
     assert "SpacyRecognizer" in recognizer_names(analyzer)
     wait_until(lambda: anonymizer.engine_state() == (anonymizer.ENGINE_GLINER, None))
-    assert loads == [True, False]
+    # The retry fetched the model first and then read it from the storage, as every load does.
+    assert downloads == [True]
+    assert loads == [True, True]
 
 
 NRP_DATE_TEXT = "Maria Weber is a British citizen of Muslim faith who supports the Labour Party and will visit us next Tuesday."
