@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values in a JSON file beside it.
 - The GLiNER model as the default detection engine, with the spaCy engine as a fallback. The model, about 1.2 GB, is
   downloaded while the app is initialized and kept in its persistent storage.
+- German language support for the three TaskProcessing task types through an optional language input: "Detect sensitive
+  text", "Redact sensitive text" and "Contains sensitive text?" analyze a German text with the German model and its
+  recognizers.
 
 ### Changed
 
