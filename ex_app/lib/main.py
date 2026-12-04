@@ -152,7 +152,7 @@ async def lifespan(app: FastAPI):
     log_sender = configure_logging()
     set_handlers(app, enabled_handler, default_init=False, trigger_handler=trigger_handler)
     # The environment layer is read here, at startup, so a bad value is reported once and not on the first task.
-    _env_settings()
+    await asyncio.to_thread(_env_settings)
     threading.Thread(target=resume_init, args=(NextcloudApp(),), daemon=True).start()
     worker = asyncio.create_task(process_tasks())
     yield
@@ -404,9 +404,8 @@ def admin_settings_form() -> SettingsForm:
 
     Field ids are the ``oc_appconfig_ex`` keys the pipeline resolves per task and file
     action, so a value saved here overrides the environment variable of the same name (see
-    the config module). Field defaults show the built-in defaults: an environment override
-    stays in force until an admin saves a value, and the form cannot see the container
-    environment.
+    the config module). No field is pre-filled: a value in force that was not saved here comes
+    from the environment or is a built-in default, and the form cannot see the environment.
     """
     return SettingsForm(
         id=ADMIN_SETTINGS_FORM_ID,
@@ -416,25 +415,28 @@ def admin_settings_form() -> SettingsForm:
         description=(
             "Detection settings for every task and file action. A value saved here overrides"
             " the environment variable of the same name and applies to work started after the"
-            " save; an empty field keeps the environment value. The defaults shown are the"
-            " built-in defaults, not the current environment overrides."
+            " save; an empty field keeps the environment value. The fields are empty until a value is saved:"
+            " the built-in default or the environment value is in force then, and greyed text in a"
+            " field is a placeholder, not a value."
         ),
         fields=[
             SettingsField(
                 id=ENV_SCORE_THRESHOLD,
                 title="Detection confidence threshold",
                 type=SettingsFieldType.NUMBER,
-                default=DEFAULT_SCORE_THRESHOLD,
+                default="",
                 description=(
                     "Minimum confidence score, from 0.0 to 1.0, for an entity to be reported"
-                    " or redacted. Until a value is saved here or set in the environment,"
-                    " entities are reported regardless of confidence; the pre-filled 0.5 is"
-                    " a suggestion, not an active filter. Recognizer scores cluster in"
-                    " coarse bands (checksum-backed recognizers such as IBANs and credit"
-                    " cards near 1.0, NER models near 0.85, URLs and phone numbers around"
-                    " 0.4 to 0.6), so raising the threshold drops whole entity types at a"
-                    " step instead of weakening detections one by one."
+                    " or redacted. No threshold is in force until a value is saved here or set"
+                    " in the environment: entities are reported regardless of confidence then."
+                    " The placeholder 0.5 is a suggestion to start from, not an active filter."
+                    " Recognizer scores cluster in coarse bands (checksum-backed"
+                    " recognizers such as IBANs and credit cards near 1.0, NER models near"
+                    " 0.85, URLs and phone numbers around 0.4 to 0.6), so raising the threshold"
+                    " drops whole entity types at a step instead of weakening detections one by"
+                    " one."
                 ),
+                placeholder=str(DEFAULT_SCORE_THRESHOLD),
             ),
         ],
     )
@@ -462,12 +464,16 @@ def _environment_settings(error: Exception) -> Settings:
 
 
 async def _resolve_task_settings(nc: AsyncNextcloudApp) -> Settings:
-    """Detection settings for one task; a failed server read keeps the environment values."""
+    """Detection settings for one task; a failed server read keeps the environment values.
+
+    The layering runs in a worker thread: a new admin pattern is compiled and tried there, and the
+    engine holds the GIL while it matches.
+    """
     try:
         records = await nc.appconfig_ex.get_values(list(ADMIN_CONFIG_KEYS))
     except Exception as e:
         return _environment_settings(e)
-    return _resolve_settings(records)
+    return await asyncio.to_thread(_resolve_settings, records)
 
 
 def _resolve_action_settings(nc: NextcloudApp) -> Settings:
@@ -919,18 +925,23 @@ def enabled_handler(enabled: bool, nc: NextcloudApp) -> str:
         if enabled:
             for provider, task_type in TASK_PROCESSING_PROVIDERS:
                 nc.providers.task_processing.register(provider, task_type)
+            APP_ENABLED.set()
             for name, label, route, mime, order in FILES_ACTIONS:
                 nc.ui.files_dropdown_menu.register_ex(name, label, route, mime=mime, icon="img/icon.svg", order=order)
             # Registering the form on every enable also refreshes its schema after upgrades
-            # (a re-registration edits the existing form in place).
-            nc.ui.settings.register_form(admin_settings_form())
-            APP_ENABLED.set()
+            # (a re-registration edits the existing form in place). Its failure costs the form and not the
+            # tasks: an error returned from here makes Nextcloud disable the ExApp again.
+            try:
+                nc.ui.settings.register_form(admin_settings_form())
+            except Exception as e:
+                nc.log(LogLvl.ERROR, f"Failed to register the settings form: {e}")
         else:
             APP_ENABLED.clear()
             for provider, _ in TASK_PROCESSING_PROVIDERS:
                 nc.providers.task_processing.unregister(provider.id)
             for name, _, _, _, _ in FILES_ACTIONS:
                 nc.ui.files_dropdown_menu.unregister(name)
+            nc.ui.settings.unregister_form(ADMIN_SETTINGS_FORM_ID)
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to {'register' if enabled else 'unregister'} app features: {e}")
         # A non-empty string is shown to the Nextcloud administrator as an error.

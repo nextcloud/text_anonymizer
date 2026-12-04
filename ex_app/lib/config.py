@@ -15,6 +15,7 @@ settings.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 from collections.abc import Mapping
@@ -30,7 +31,7 @@ LOGGER = logging.getLogger("text_anonymizer.config")
 
 #: The confidence threshold suggested in the settings form. No threshold is in force until
 #: the administrator saves one or the environment sets ``TEXT_ANONYMIZER_SCORE_THRESHOLD``;
-#: this value is what the form pre-fills, not an implicit filter.
+#: this value is what the form shows as a placeholder, not an implicit filter.
 DEFAULT_SCORE_THRESHOLD = 0.5
 
 ENV_SCORE_THRESHOLD = "TEXT_ANONYMIZER_SCORE_THRESHOLD"
@@ -86,19 +87,38 @@ class Settings:
         )
 
 
+def _admin_value(values: Mapping[str, str], key: str) -> str:
+    """The value the administrator saved for ``key``, without the whitespace around it.
+
+    An absent or blank value is the empty string, which keeps the lower level.
+    """
+    return (values.get(key) or "").strip()
+
+
+@functools.lru_cache(maxsize=256)
+def _admin_threshold(raw: str) -> float | None:
+    """The threshold in the admin value ``raw``, parsed once per value and process."""
+    return _parse_layered_threshold(raw, "admin")
+
+
+def forget_cached() -> None:
+    """Forget the admin values parsed so far: the next use parses them anew."""
+    for cached in (_admin_threshold,):
+        cached.cache_clear()
+
+
 def apply_admin_config(base: Settings, values: Mapping[str, str]) -> Settings:
     """Layer admin-saved appconfig values over ``base``.
 
-    A value set on the server wins; an unset or empty key keeps the lower level. Invalid
-    values fail soft to the lower level with a warning naming the key, so an admin typo can
-    never break task processing.
+    A value set on the server wins; an unset or empty key keeps the lower level. Invalid values fail soft to
+    the lower level with a warning naming the key, logged once per value, so an admin typo can never break task
+    processing. Each value is parsed once per value and process, so that no task repeats the work or the warnings
+    of the one before.
     """
     overrides: dict[str, object] = {}
-    raw = values.get(ENV_SCORE_THRESHOLD)
-    if raw:
-        threshold = _parse_layered_threshold(raw, "admin")
-        if threshold is not None:
-            overrides["score_threshold"] = threshold
+    raw = _admin_value(values, ENV_SCORE_THRESHOLD)
+    if raw and (threshold := _admin_threshold(raw)) is not None:
+        overrides["score_threshold"] = threshold
     return replace(base, **overrides) if overrides else base
 
 
