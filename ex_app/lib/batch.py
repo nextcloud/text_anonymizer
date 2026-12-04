@@ -8,7 +8,7 @@ import os
 import posixpath
 import re
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 from nc_py_api import NextcloudApp, NextcloudException
 from nc_py_api.files import FsNode
@@ -117,15 +117,28 @@ def _original_path(user_path: str) -> str:
     return posixpath.join(directory, f"{REDACTED_SUFFIX_RE.sub('', stem)}{ext}")
 
 
+def is_redacted_copy(user_path: str) -> bool:
+    """Whether the file at ``user_path`` is named like a redacted copy, e.g. ``notes (redacted 2).txt``."""
+    return REDACTED_SUFFIX_RE.search(posixpath.splitext(posixpath.basename(user_path))[0]) is not None
+
+
+def redacted_copies_by_original(nodes: Iterable[FsNode]) -> dict[str, list[FsNode]]:
+    """The redacted copies among ``nodes``, keyed by the path of the original each was made from."""
+    copies: dict[str, list[FsNode]] = {}
+    for node in nodes:
+        if not node.is_dir and is_redacted_copy(node.user_path):
+            copies.setdefault(_original_path(node.user_path), []).append(node)
+    return copies
+
+
 def redacted_copy_is_fresh(nc: NextcloudApp, node: FsNode) -> bool:
     """Whether ``node`` is already redacted and up to date, so an action on it is a no-op.
 
-    A regular file is fresh when its redacted copy exists and is newer than the file itself.
+    A regular file is fresh when one of its redacted copies is newer than the file itself.
     A file that is itself a redacted copy is fresh when it is newer than the original it was
     made from; editing the original makes the copy stale and the next run redacts both again.
     """
-    canonical = canonical_redacted_copy_path(node.user_path)
-    if canonical == node.user_path:
+    if is_redacted_copy(node.user_path):
         try:
             original = nc.files.by_path(_original_path(node.user_path))
         except NextcloudException as e:
@@ -133,14 +146,8 @@ def redacted_copy_is_fresh(nc: NextcloudApp, node: FsNode) -> bool:
                 return False
             raise
         return node.info.last_modified > original.info.last_modified
-    try:
-        copy = nc.files.by_path(canonical)
-    except NextcloudException as e:
-        # WebDAV lookups raise a plain NextcloudException for a missing path (see path_exists).
-        if e.status_code == 404:
-            return False
-        raise
-    return copy.info.last_modified > node.info.last_modified
+    copies = redacted_copies_by_original(nc.files.listdir(posixpath.dirname(node.user_path)))
+    return any(copy.info.last_modified > node.info.last_modified for copy in copies.get(node.user_path, []))
 
 
 def redact_file_copy(nc: NextcloudApp, node: FsNode, redact: RedactFn) -> str | None:
