@@ -66,7 +66,8 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
 - **English only.** Texts in other languages are analyzed with the English model and recognizers, so many entities
   will be missed.
 - **The GLiNER engine downloads its model.** About 1.2 GB are fetched from the Hugging Face Hub while the app is
-  initialized and kept in the app's persistent storage. If the Hub is unreachable, the spaCy engine is used instead;
+  initialized and kept in the app's persistent storage. If the Hub is unreachable, the spaCy engine is used instead
+  and the download is tried again later, after a minute at first and at most once an hour;
   `TEXT_ANONYMIZER_ENGINE=spacy` skips the download.
 - **Detection is not perfect.** Presidio combines pattern matching with a statistical model, so it can miss entities
   and flag text that is not sensitive. Check the output before relying on it, especially for sensitive data.
