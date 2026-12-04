@@ -40,7 +40,7 @@ from presidio_analyzer.predefined_recognizers import (
 )
 from presidio_analyzer.recognizer_registry import RecognizerRegistry
 from presidio_anonymizer import AnonymizerEngine
-from presidio_anonymizer.entities import OperatorConfig, OperatorResult
+from presidio_anonymizer.entities import EngineResult, OperatorConfig, OperatorResult
 from py3langid.langid import MODEL_FILE, LanguageIdentifier
 from spacy.util import is_package
 from tqdm import tqdm
@@ -606,6 +606,17 @@ def _analyze(
     return results
 
 
+def _resolve_kept(anonymizer: AnonymizerEngine, text: str, results: list[RecognizerResult]) -> EngineResult:
+    """Return the anonymizer's result for ``results`` with the keep operators.
+
+    The result holds the entities left after the overlaps are resolved, each with its text, and the text the
+    operators rebuild. The rebuilt text is ``text`` itself, and the offsets of the entities address it, unless
+    two of the entities left overlap: their shared part is written twice then, and the offsets are counted from
+    the rebuilt text.
+    """
+    return anonymizer.anonymize(text=text, analyzer_results=results, operators=_KEEP_OPERATORS)
+
+
 def _resolve_overlaps(
     anonymizer: AnonymizerEngine, text: str, results: list[RecognizerResult]
 ) -> list[OperatorResult]:
@@ -613,7 +624,7 @@ def _resolve_overlaps(
 
     The same Presidio resolution, with keep operators.
     """
-    return anonymizer.anonymize(text=text, analyzer_results=results, operators=_KEEP_OPERATORS).items
+    return _resolve_kept(anonymizer, text, results).items
 
 
 def _drop_outscored_urls(results: list[RecognizerResult]) -> list[RecognizerResult]:
