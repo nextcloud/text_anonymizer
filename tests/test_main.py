@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import main
 import pytest
+from config import ADMIN_CONFIG_KEYS, ENV_SCORE_THRESHOLD, Settings
 from fakes import make_async_nc
 from nc_py_api import NextcloudException
 from nc_py_api.files import ActionFileInfo
@@ -246,7 +247,7 @@ def test_pseudonymize_file_non_utf8(monkeypatch):
 def test_redact_file_uploads_redacted_copy(monkeypatch):
     redactions = []
 
-    def redact_text(text, language, foreign_identifiers):
+    def redact_text(text, language, foreign_identifiers, settings):
         redactions.append((language, foreign_identifiers))
         return text.replace("John", "<PERSON>")
 
@@ -269,6 +270,26 @@ def test_redact_file_uploads_redacted_copy(monkeypatch):
     # The Files action has no language input: the text decides its language, and the identifiers of every
     # supported language are redacted.
     assert redactions == [(None, True)]
+
+
+def test_redact_file_hands_the_settings_over_when_nothing_is_set(monkeypatch):
+    """With nothing set anywhere the action makes the same call as with settings: what the built-in defaults
+    mean is decided in the pipeline, not once more in the action."""
+    for key in ADMIN_CONFIG_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    redact_text = MagicMock(return_value="Hi")
+    monkeypatch.setattr(main, "redact_text", redact_text)
+    nc = make_nc()
+    node = nc.files.by_id.return_value
+    node.is_dir = False
+    node.name = "notes.txt"
+    node.user_path = "/notes.txt"
+    node.info.size = 2
+    nc.files.download.return_value = b"Hi"
+
+    main.redact_file(nc, make_file_info())
+
+    redact_text.assert_called_once_with("Hi", language=None, foreign_identifiers=True, settings=Settings())
 
 
 @pytest.mark.parametrize("is_dir", [None, True])
@@ -315,7 +336,7 @@ def test_redact_file_unexpected_error():
 def in_both_together(step):
     """Wrap the analysis ``step`` so that two runs are inside it together: each waits for the other, for up to 5 s."""
     barrier = threading.Barrier(2, timeout=5)
-    return lambda text, **kwargs: (barrier.wait(), step(text, **kwargs))[1]
+    return lambda *args, **kwargs: (barrier.wait(), step(*args, **kwargs))[1]
 
 
 def hold_first_upload(nc: FolderNc) -> tuple[threading.Event, threading.Event]:
@@ -526,23 +547,29 @@ def test_wait_for_trigger(events):
 
 
 def test_process_task_reports_output_and_progress(monkeypatch):
-    def handler(task_input, on_progress):
+    seen = []
+
+    def handler(task_input, on_progress, settings):
+        seen.append(settings)
         on_progress(50.0)
         on_progress(100.0)
         return {"output": task_input["input"].upper()}
 
     monkeypatch.setitem(main.TASK_HANDLERS, "text_anonymizer:redact_pii", handler)
     nc = make_async_nc()
+    nc.appconfig_ex.get_values = AsyncMock(return_value=[SimpleNamespace(key=ENV_SCORE_THRESHOLD, value="0.7")])
     task = {"id": 7, "type": "text_anonymizer:redact_pii", "input": {"input": "hello"}}
 
     asyncio.run(main.process_task(nc, task))
 
     assert [call.args for call in nc.providers.task_processing.set_progress.await_args_list] == [(7, 50.0), (7, 100.0)]
     nc.providers.task_processing.report_result.assert_awaited_once_with(7, {"output": "HELLO"})
+    # the handler runs with the settings resolved for the task: the admin values over the environment
+    assert [resolved.score_threshold for resolved in seen] == [0.7]
 
 
 def test_process_task_reports_error(monkeypatch):
-    def handler(text, on_progress):
+    def handler(text, on_progress, settings):
         raise ValueError("bad input")
 
     monkeypatch.setitem(main.TASK_HANDLERS, "text_anonymizer:detect_pii", handler)

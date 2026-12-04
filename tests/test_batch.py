@@ -25,6 +25,7 @@ from niquests.exceptions import ChunkedEncodingError
 
 import batch
 import main
+from config import ADMIN_CONFIG_KEYS, Settings
 from test_logging import logging_to
 from batch import (
     DEFAULT_MAX_FILE_BYTES,
@@ -903,7 +904,7 @@ def test_folder_action_redacts_each_file_in_its_language(monkeypatch):
 
     main.redact_files("admin", [action_info(docs, "dir")])
 
-    assert analyses == [{"language": None, "foreign_identifiers": True}]
+    assert analyses == [{"language": None, "foreign_identifiers": True, "settings": Settings()}]
     assert "docs/a (redacted).txt" in nc.files.uploads
 
 
@@ -1596,13 +1597,17 @@ def test_a_run_reads_the_records_of_its_folder_in_one_request_and_a_repeat_downl
     details = [result.detail for result in report.skipped]
     assert details.count("a redacted copy is already up to date") == 5
     assert details.count("a redacted copy is never redacted again") == 5
-    # A single-file action reads the one record it needs once, under the lock.
+    # A single-file action reads the admin settings once, then the one record it needs once, under the lock.
     monkeypatch.setattr(main, "redact_text", fake_redact)
     nc.appconfig_ex.calls.clear()
     node = nc.files.add_file("notes.txt", b"one", "text/plain")
     main.redact_file(nc, action_info(node, "file"))
     key = batch.RECORD_KEY_PREFIX + str(node.info.fileid)
-    assert nc.appconfig_ex.calls == [("get_values", [key]), ("set_value", key)]
+    assert nc.appconfig_ex.calls == [
+        ("get_values", list(ADMIN_CONFIG_KEYS)),
+        ("get_values", [key]),
+        ("set_value", key),
+    ]
 
 
 def test_single_file_action_redacts_again_after_a_restored_version(monkeypatch):

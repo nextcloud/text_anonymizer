@@ -1,0 +1,295 @@
+# SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+"""Admin configuration tests.
+
+Precedence (default < env < appconfig), parsing fail-soft behavior, the result filter
+semantics and the declarative settings form.
+"""
+
+from __future__ import annotations
+
+import logging
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from presidio_analyzer import RecognizerResult
+
+import anonymizer
+import batch
+from config import (
+    ADMIN_CONFIG_KEYS,
+    DEFAULT_SCORE_THRESHOLD,
+    ENV_SCORE_THRESHOLD,
+    Settings,
+    apply_admin_config,
+    filter_results,
+)
+from nc_py_api import NextcloudException
+from nc_py_api.ex_app.ui.settings import SettingsFieldType
+
+#: One value per knob per precedence level; the admin value beats env, env beats default.
+ENV_LEVEL = {
+    ENV_SCORE_THRESHOLD: "0.7",
+}
+ADMIN_LEVEL = {
+    ENV_SCORE_THRESHOLD: "0.3",
+}
+
+
+def test_admin_config_keys_are_the_environment_variable_names() -> None:
+    assert ADMIN_CONFIG_KEYS == (
+        "TEXT_ANONYMIZER_SCORE_THRESHOLD",
+    )
+
+
+def test_precedence_admin_beats_env_beats_default_per_knob() -> None:
+    from_env = Settings.from_env(ENV_LEVEL)
+    assert from_env.score_threshold == 0.7
+    layered = apply_admin_config(from_env, ADMIN_LEVEL)
+    assert layered.score_threshold == 0.3
+
+
+def test_defaults_apply_without_env_or_admin() -> None:
+    settings = Settings.from_env({})
+    assert settings == Settings()
+    assert settings.score_threshold is None
+
+
+def test_no_score_threshold_until_the_threshold_itself_is_set() -> None:
+    """Only a threshold saved by the admin or set in the environment filters by score.
+
+    Saving an unrelated knob must not silently start dropping low-score detections.
+    """
+    assert Settings.from_env({}).score_threshold is None
+    assert Settings.from_env({ENV_SCORE_THRESHOLD: "0.7"}).score_threshold == 0.7
+
+
+def test_unset_or_empty_admin_key_keeps_the_env_value() -> None:
+    base = Settings.from_env(
+        {ENV_SCORE_THRESHOLD: "0.7"}
+    )
+    for empty in ("", "   "):
+        values = {ENV_SCORE_THRESHOLD: empty}
+        assert apply_admin_config(base, values) == base
+
+
+@pytest.mark.parametrize("bad", ["0,5", "abc", "1.5", "-0.1", "nan", "inf"])
+def test_invalid_env_threshold_fails_soft_and_keeps_the_other_settings(caplog, bad: str) -> None:
+    """One bad value in the environment hides none of the others: the threshold stays unset and filters nothing."""
+    env = {ENV_SCORE_THRESHOLD: bad}
+    with caplog.at_level(logging.WARNING, logger="text_anonymizer.config"):
+        settings = Settings.from_env(env)
+    assert settings == Settings()
+    assert ENV_SCORE_THRESHOLD in caplog.text
+
+
+@pytest.mark.parametrize("bad", ["abc", "1.5", "-0.1", "nan", "inf"])
+def test_invalid_admin_threshold_fails_soft_to_the_lower_level(caplog, bad: str) -> None:
+    base = Settings.from_env({ENV_SCORE_THRESHOLD: "0.7"})
+    with caplog.at_level(logging.WARNING, logger="text_anonymizer.config"):
+        layered = apply_admin_config(base, {ENV_SCORE_THRESHOLD: bad})
+    assert layered.score_threshold == 0.7
+    assert ENV_SCORE_THRESHOLD in caplog.text
+
+
+def _result(entity_type: str, start: int, end: int, score: float) -> RecognizerResult:
+    return RecognizerResult(entity_type=entity_type, start=start, end=end, score=score)
+
+
+def test_filter_results_applies_the_confidence_threshold() -> None:
+    results = [
+        _result("PERSON", 0, 4, 0.85),
+        _result("PHONE_NUMBER", 10, 22, 0.40),
+        _result("URL", 30, 48, 0.50),
+    ]
+    kept = filter_results(results, "some text", Settings(score_threshold=0.5))
+    assert [r.entity_type for r in kept] == ["PERSON", "URL"]
+    # the boundary itself is kept: "minimum score" semantics, like Presidio's score_threshold
+    assert filter_results(results, "some text", Settings(score_threshold=0.85))[0].score == 0.85
+
+
+def test_filter_results_preserves_order_and_input() -> None:
+    results = [_result("PERSON", 0, 4, 0.9), _result("URL", 5, 9, 0.2)]
+    kept = filter_results(results, "text", Settings(score_threshold=0.5))
+    assert kept == [results[0]]
+    assert len(results) == 2  # the input list is not mutated
+
+
+# --- declarative admin form (the AppAPI admin surface) -----------------------
+
+
+def _form():
+    from main import admin_settings_form
+
+    return admin_settings_form()
+
+
+def test_admin_form_fields_are_the_appconfig_keys_with_builtin_defaults() -> None:
+    form = _form()
+    assert form.id == "detection_settings"
+    assert form.section_type == "admin"
+    assert form.section_id == "declarative_settings"
+    assert [f.id for f in form.fields] == list(ADMIN_CONFIG_KEYS)
+    assert [f.default for f in form.fields] == [""]
+
+
+def test_admin_form_shows_the_threshold_as_a_placeholder_and_not_as_a_value() -> None:
+    """Nothing is saved and the input shows no value: 0.5 is the placeholder.
+
+    The help text says that no threshold is in force until one is saved here or set in the
+    environment.
+    """
+    threshold_field = next(f for f in _form().fields if f.id == ENV_SCORE_THRESHOLD)
+    assert threshold_field.placeholder == "0.5" == str(DEFAULT_SCORE_THRESHOLD)
+    assert "placeholder" in threshold_field.description
+    assert "pre-filled" not in threshold_field.description
+    assert (
+        "No threshold is in force until a value is saved here or set in the environment" in threshold_field.description
+    )
+
+
+def test_admin_form_threshold_field_is_a_number() -> None:
+    threshold_field = next(f for f in _form().fields if f.id == ENV_SCORE_THRESHOLD)
+    assert threshold_field.type == SettingsFieldType.NUMBER
+
+
+def test_admin_form_id_survives_the_settings_ui_prefix_strip() -> None:
+    """The settings UI submits form.id with the app prefix stripped.
+
+    An id containing the prefix would make every real-UI save address an unregistered
+    form (silently dropped).
+    """
+    assert "text_anonymizer_" not in _form().id
+
+
+class _FakeSettingsUI:
+    """The settings UI of Nextcloud as the ExApp sees it: it records the forms, and can fail on registering one."""
+
+    def __init__(self, fails_with: Exception | None = None) -> None:
+        self.forms: list[object] = []
+        self.unregistered: list[str] = []
+        self.fails_with = fails_with
+
+    def register_form(self, form) -> None:
+        if self.fails_with is not None:
+            raise self.fails_with
+        self.forms.append(form)
+
+    def unregister_form(self, form_id: str, not_fail: bool = True) -> None:
+        self.unregistered.append(form_id)
+
+
+def _ex_app_ui(settings: _FakeSettingsUI) -> tuple[SimpleNamespace, list[str]]:
+    """A Nextcloud client whose task processing, Files menu and log record what the ExApp does with them."""
+    calls: list[str] = []
+
+    def record(name: str):
+        return lambda *args, **kwargs: calls.append(name)
+
+    nc = SimpleNamespace(
+        providers=SimpleNamespace(
+            task_processing=SimpleNamespace(register=record("task type"), unregister=record("no task type"))
+        ),
+        ui=SimpleNamespace(
+            files_dropdown_menu=SimpleNamespace(
+                register_ex=record("Files action"), unregister=record("no Files action")
+            ),
+            settings=settings,
+        ),
+        log=lambda level, message: calls.append(f"log: {message}"),
+    )
+    return nc, calls
+
+
+def test_enabled_handler_registers_the_admin_form() -> None:
+    from main import ADMIN_SETTINGS_FORM_ID, APP_ENABLED, FILES_ACTIONS, enabled_handler
+
+    settings_ui = _FakeSettingsUI()
+    nc, calls = _ex_app_ui(settings_ui)
+    try:
+        assert enabled_handler(True, nc) == ""
+        assert [form.id for form in settings_ui.forms] == [ADMIN_SETTINGS_FORM_ID]
+        assert enabled_handler(False, nc) == ""
+        assert settings_ui.unregistered == [ADMIN_SETTINGS_FORM_ID]
+        after_registrations = 3 + len(FILES_ACTIONS)
+        assert calls[after_registrations:] == ["no task type"] * 3 + ["no Files action"] * len(FILES_ACTIONS)
+    finally:
+        APP_ENABLED.clear()
+
+
+def test_a_failing_settings_form_costs_the_form_and_not_the_tasks() -> None:
+    """The tasks run whatever the settings form does.
+
+    The flag that lets the task loop ask for work is set once the task providers are registered, and the form is
+    registered after it: a form call that fails is logged and not returned, since Nextcloud disables an ExApp whose
+    enabled handler answers with an error, whatever the flag says.
+    """
+    from main import APP_ENABLED, FILES_ACTIONS, enabled_handler
+
+    settings_ui = _FakeSettingsUI(fails_with=NextcloudException(503, "OCS temporarily unavailable"))
+    nc, calls = _ex_app_ui(settings_ui)
+    try:
+        assert enabled_handler(True, nc) == ""
+        assert APP_ENABLED.is_set()
+        assert calls[:3] == ["task type", "task type", "task type"]
+        assert calls[3:-1] == ["Files action"] * len(FILES_ACTIONS)
+        assert calls[-1].startswith("log: Failed to register the settings form")
+    finally:
+        APP_ENABLED.clear()
+
+
+@pytest.mark.parametrize(("task_type", "function"), [("detect_pii", "detect_pii"), ("redact_pii", "redact_text")])
+def test_task_handlers_pass_the_settings_on(monkeypatch, task_type: str, function: str) -> None:
+    """The settings a task resolved reach ``detect_pii`` and ``redact_text`` through the task handlers."""
+    import main
+
+    settings = Settings(score_threshold=0.7)
+    detect = MagicMock(return_value="done")
+    monkeypatch.setattr(main, function, detect)
+
+    assert main.TASK_HANDLERS[f"text_anonymizer:{task_type}"]({"input": "Alice met Bob."}, settings=settings) == {
+        "output": "done"
+    }
+    detect.assert_called_once_with("Alice met Bob.", language="en", on_progress=None, settings=settings)
+
+
+def test_an_invalid_admin_value_is_logged_once_per_value_and_key(caplog) -> None:
+    """Every task layers the admin values again; an invalid value is warned about once, not on every task."""
+    invalid = {ENV_SCORE_THRESHOLD: "0,5"}
+    with caplog.at_level(logging.WARNING, logger="text_anonymizer.config"):
+        for _ in range(4):
+            assert apply_admin_config(Settings(), invalid) == Settings()
+    assert caplog.text.count("Ignoring invalid admin value for TEXT_ANONYMIZER_SCORE_THRESHOLD: '0,5'") == 1
+def test_info_xml_declares_the_environment_fallbacks() -> None:
+    """AppAPI only passes declared variable names into the container.
+
+    Every env knob must therefore be declared, and the display names must match the
+    admin form field titles.
+    """
+    tree = ET.parse(Path(__file__).resolve().parents[1] / "appinfo" / "info.xml")
+    variables = tree.getroot().find("external-app").find("environment-variables")
+    declared = {v.findtext("name"): v.findtext("display-name") for v in variables.findall("variable")}
+    assert set(ADMIN_CONFIG_KEYS) <= set(declared)
+    by_id = {f.id: f.title for f in _form().fields}
+    for key in ADMIN_CONFIG_KEYS:
+        assert declared[key] == by_id[key], key
+
+
+def test_info_xml_declares_no_variable_the_code_does_not_read() -> None:
+    """Every declared variable must be a knob the pipeline resolves; extras are dead UI."""
+    tree = ET.parse(Path(__file__).resolve().parents[1] / "appinfo" / "info.xml")
+    variables = tree.getroot().find("external-app").find("environment-variables")
+    declared = {v.findtext("name") for v in variables.findall("variable")}
+    # The engine choice and the size limit are read by the code too, so they are no dead UI either.
+    assert declared == set(ADMIN_CONFIG_KEYS) | {anonymizer.ENGINE_ENV_VAR, batch.MAX_FILE_BYTES_ENV}
+
+
+def test_readme_documents_every_admin_setting() -> None:
+    """The README configuration list stays in sync with the settings the form exposes."""
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    for key in ADMIN_CONFIG_KEYS:
+        assert key in readme, key

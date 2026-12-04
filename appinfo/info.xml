@@ -21,6 +21,8 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 - **Redact text files**: a "Redact text" action in Files that saves a redacted copy next to the original text file, which is left unchanged.
 - **Pseudonymize text files**: a "Pseudonymize text" action in Files that does the same as the reversible mode of the redact task for a file: it saves a pseudonymized copy next to the original text file, with a JSON file holding the mapping from its placeholders to the original values.
 - **Redact all text files in a folder**: a "Redact all text files" action in Files that redacts every text file in the folder and its subfolders, saves a copy next to each original and reports the outcome in one notification. Beyond text files it takes structured text such as JSON, YAML, XML and shell scripts. Files larger than the size limit are skipped, by this action and by "Redact text".
+- **Configurable detection**: administrators can set a confidence threshold under Administration settings (ExApps
+  Settings), with an environment-variable fallback.
 - Detects names, email addresses, phone numbers, locations, dates, credit card numbers, IBANs, IP addresses, URLs and more.
 - Handles long texts and reports task progress.
 
@@ -31,7 +33,6 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 - The detection task's output, the mapping that the reversible mode returns and the mapping file of a pseudonymized copy all hold the original values, so keep them as private as the original.
 - The Files actions only support UTF-8 encoded plain text files, not documents such as ODT, DOCX or PDF.
 - Tasks are processed one at a time on the CPU.
-- No settings yet.
 	]]>
 	</description>
 	<version>0.1.0</version>
@@ -65,6 +66,11 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 				<display-name>Detection engine</display-name>
 				<description>gliner (default) detects entities with the GLiNER model; its weights, about 1.2 GB, are downloaded while the app is installed or initialized. spacy detects them with the built-in spaCy models and downloads nothing.</description>
 				<default>gliner</default>
+			</variable>
+			<variable>
+				<name>TEXT_ANONYMIZER_SCORE_THRESHOLD</name>
+				<display-name>Detection confidence threshold</display-name>
+				<description>Optional. Environment fallback for the admin setting of the same name (Administration settings, ExApps Settings): a value an admin saves there overrides this one. Minimum confidence score (0.0 to 1.0) for an entity to be reported or redacted; until this or the admin setting is set, entities are reported regardless of confidence. Suggested value: 0.5.</description>
 			</variable>
 		</environment-variables>
 		<routes>
