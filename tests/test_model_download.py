@@ -18,6 +18,7 @@ import anonymizer
 import main
 import pytest
 from fastapi import BackgroundTasks
+from nc_py_api import NextcloudException, NextcloudExceptionNotFound
 
 TOKENIZER = "microsoft/mdeberta-v3-base"
 # What a dry run of the download reports: one big file and three small ones.
@@ -25,11 +26,26 @@ MODEL_FILES = [SimpleNamespace(file_size=size) for size in (1_500_000, 2_000, 70
 
 
 class FakeNC:
-    def __init__(self):
+    """NextcloudApp stand-in: records the init status AppAPI is given and answers the enabled state.
+
+    ``failures`` are raised instead of an answer, one per request; then ``state`` is returned.
+    """
+
+    def __init__(self, state=1, failures=None):
         self.status = []
+        self.asks = 0
+        self.state = state
+        self.failures = list(failures or [])
 
     def set_init_status(self, progress, error=""):
         self.status.append((progress, error))
+
+    def ocs(self, method, path):
+        assert (method, path) == ("GET", "/ocs/v1.php/apps/app_api/ex-app/state")
+        self.asks += 1
+        if self.failures:
+            raise self.failures.pop(0)
+        return self.state
 
 
 @pytest.fixture
@@ -177,11 +193,11 @@ def test_init_endpoint_answers_at_once_and_downloads_in_the_background():
     assert len(background_tasks.tasks) == 1
 
 
-def test_start_of_an_enabled_app_resumes_the_model_download(monkeypatch):
-    """AppAPI sends its init once, so a start of an enabled app finishes the download of the model itself.
+def test_the_start_of_the_app_hands_the_enabled_state_to_the_background(monkeypatch):
+    """Whatever the state is, a start of the app hands it to a thread.
 
-    An app that is not enabled at its start is left to the init AppAPI is about to send, so that nothing
-    is downloaded twice.
+    A start while Nextcloud is down, as after a reboot of the host, must hold neither the startup nor the
+    heartbeat up; nc_py_api's ``enabled_state`` is False then, as for a disabled app.
     """
     started = threading.Event()
     monkeypatch.setattr(main, "set_handlers", lambda *args, **kwargs: None)
@@ -194,21 +210,85 @@ def test_start_of_an_enabled_app_resumes_the_model_download(monkeypatch):
 
     monkeypatch.setattr(main, "process_tasks", idle_worker)
     nc = MagicMock()
+    nc.enabled_state = False
+    nc.ocs.side_effect = ConnectionError("Nextcloud is not running")
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
 
     async def start():
         async with main.lifespan(main.APP):
             pass
 
-    nc.enabled_state = False
-    asyncio.run(start())
-    assert not started.wait(0.3)
-    assert not main.APP_ENABLED.is_set()
-
-    nc.enabled_state = True
     asyncio.run(start())
     assert started.wait(5)
+
+
+def test_an_enabled_app_is_ready_for_its_tasks_and_finishes_the_download_at_its_start(monkeypatch):
+    """An enabled app serves its tasks and its model is made ready: AppAPI sends its init once."""
+    monkeypatch.setattr(main, "APP_ENABLED", threading.Event())
+    downloads = []
+
+    def download_model(on_progress):
+        downloads.append(1)
+        on_progress(50)
+
+    monkeypatch.setattr(main, "download_model", download_model)
+    nc = FakeNC(state=1)
+
+    main.resume_init(nc)
+
     assert main.APP_ENABLED.is_set()
+    assert downloads == [1]
+    assert nc.status == [(50, ""), (100, "")]
+
+
+@pytest.mark.parametrize(
+    "nc",
+    [FakeNC(state=0), FakeNC(failures=[NextcloudExceptionNotFound("ExApp not found")])],
+    ids=["disabled", "not registered"],
+)
+def test_a_disabled_or_unregistered_app_does_nothing(monkeypatch, nc):
+    """Only an enabled app downloads and reports.
+
+    A disabled app must not get itself re-enabled by a progress report, and an unregistered one is left to
+    the init AppAPI is about to send.
+    """
+    monkeypatch.setattr(main, "APP_ENABLED", threading.Event())
+    downloads = []
+    monkeypatch.setattr(main, "download_model", lambda on_progress: downloads.append(1))
+
+    main.resume_init(nc)
+
+    assert downloads == []
+    assert nc.status == []
+    assert not main.APP_ENABLED.is_set()
+
+
+def test_the_enabled_state_is_asked_again_while_nextcloud_does_not_answer(monkeypatch, caplog):
+    """A start while Nextcloud is down asks again until it answers: a failed request is not a disabled app."""
+    monkeypatch.setattr(main, "APP_ENABLED", threading.Event())
+    monkeypatch.setattr(main, "ENABLED_STATE_RETRY_DELAYS", (0, 0))
+    downloads = []
+    monkeypatch.setattr(main, "download_model", lambda on_progress: downloads.append(1))
+    nc = FakeNC(state=1, failures=[ConnectionError("Nextcloud is not running"), NextcloudException(503, "down")])
+
+    with caplog.at_level(logging.WARNING, logger="main"):
+        main.resume_init(nc)
+
+    assert nc.asks == 3
+    assert downloads == [1]
+    assert main.APP_ENABLED.is_set()
+    assert len(caplog.records) == 2
+
+
+def test_an_installed_app_with_a_complete_model_downloads_nothing(monkeypatch, downloads):
+    """A start with the model in place costs no download: 100 % is reported once, which AppAPI ignores."""
+    downloads.storage_model_complete = True
+    nc = FakeNC(state=1)
+
+    main.resume_init(nc)
+
+    assert nc.status == [(100, "")]
+    assert all(options.get("local_files_only") for _, options in downloads.snapshot)
 
 
 def test_resume_init_reports_the_progress_and_never_raises(monkeypatch, caplog):

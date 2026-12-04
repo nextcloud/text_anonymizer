@@ -33,7 +33,7 @@ from batch import (
 from fastapi import BackgroundTasks, Depends, FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from nc_py_api import AsyncNextcloudApp, NextcloudApp
+from nc_py_api import AsyncNextcloudApp, NextcloudApp, NextcloudException, NextcloudExceptionNotFound
 from nc_py_api.ex_app import (
     AppAPIAuthMiddleware,
     LogLvl,
@@ -131,10 +131,7 @@ def flush_logs(sender: logging.handlers.QueueListener) -> None:
 async def lifespan(app: FastAPI):
     log_sender = configure_logging()
     set_handlers(app, enabled_handler, default_init=False, trigger_handler=trigger_handler)
-    nc = NextcloudApp()
-    if nc.enabled_state:
-        APP_ENABLED.set()
-        threading.Thread(target=resume_init, args=(nc,), daemon=True).start()
+    threading.Thread(target=resume_init, args=(NextcloudApp(),), daemon=True).start()
     worker = asyncio.create_task(process_tasks())
     yield
     SHUTDOWN.set()
@@ -148,6 +145,12 @@ async def lifespan(app: FastAPI):
 APP = FastAPI(lifespan=lifespan)
 APP.add_middleware(AppAPIAuthMiddleware)  # set global AppAPI authentication middleware
 APP.mount("/img", StaticFiles(directory=Path(__file__).parent.parent / "img"), name="img")
+
+# Seconds to wait before the enabled state is asked for again while Nextcloud does not answer; the last value
+# then repeats.
+ENABLED_STATE_RETRY_DELAYS = (5, 30, 60)
+# The endpoint behind nc_py_api's ``enabled_state``, which is False when the request fails.
+EX_APP_STATE_PATH = "/ocs/v1.php/apps/app_api/ex-app/state"
 
 
 def download_model_task(nc: NextcloudApp) -> None:
@@ -163,14 +166,40 @@ def download_model_task(nc: NextcloudApp) -> None:
     nc.set_init_status(100)
 
 
+def enabled_state(nc: NextcloudApp) -> bool:
+    """The enabled state of the app, asked for until Nextcloud answers; False for an app that is not registered.
+
+    A container that starts while Nextcloud is down, as after a reboot of the host, would otherwise take the
+    failed request for a disabled app and never serve a task, as nc_py_api's ``enabled_state`` is False in
+    both cases. ``ocs`` raises instead: the answer that the app is not registered is final, and a connection
+    that fails, a timeout, an HTTP error or a body that is no JSON is asked again after a pause.
+    """
+    failures = 0
+    while True:
+        try:
+            return bool(nc.ocs("GET", EX_APP_STATE_PATH))
+        except NextcloudExceptionNotFound:
+            return False
+        except (NextcloudException, OSError, ValueError) as e:
+            delay = ENABLED_STATE_RETRY_DELAYS[min(failures, len(ENABLED_STATE_RETRY_DELAYS) - 1)]
+            failures += 1
+            LOGGER.warning("The enabled state could not be read, asking again in %d s: %s", delay, e)
+            time.sleep(delay)
+
+
 def resume_init(nc: NextcloudApp) -> None:
-    """Finish the download of the model if a restart of the container cut the init short.
+    """Enable the app if AppAPI says so, then finish the download of the model if a restart cut the init short.
 
     AppAPI sends its init once, at the registration or the update, so a restart during the download left the
-    app at that progress for good. On every start of an enabled app the model is checked in the storage, which
-    costs no network when it is complete, and downloaded again when it is not. The progress goes to AppAPI as
-    during the init: it enables the app at the end, and it ignores the report when the init was over already.
+    app at that progress for good. It marks an app enabled before it dispatches the init, so the state is set
+    when a first install or an update is cut short too; a disabled or unregistered app does nothing. For an
+    enabled app the model is checked in the storage, which costs no network when it is complete, and downloaded
+    again when it is not. The progress goes to AppAPI as during the init, and the final 100 % is what finishes an
+    init that was cut short after the download; AppAPI ignores it when the init was over already.
     """
+    if not enabled_state(nc):
+        return
+    APP_ENABLED.set()
     try:
         download_model_task(nc)
     except Exception as e:
