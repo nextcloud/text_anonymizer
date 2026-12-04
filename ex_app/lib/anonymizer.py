@@ -20,6 +20,7 @@ from pathlib import Path
 from presidio_analyzer import AnalyzerEngine, RecognizerResult
 from presidio_analyzer.nlp_engine import NlpEngineProvider
 from presidio_analyzer.predefined_recognizers import (
+    CreditCardRecognizer,
     DeBsnrRecognizer,
     DeFuehrerscheinRecognizer,
     DeHandelsregisterRecognizer,
@@ -106,6 +107,19 @@ GERMAN_RECOGNIZERS = (
 )
 # The types the spaCy NER keeps delivering next to the GLiNER model.
 GLINER_SPACY_ENTITIES = ("NRP", "DATE_TIME")
+# Presidio's default configuration registers the credit card recognizer for en, es, it and pl.
+GERMAN_CARD_CONTEXT = [
+    "kreditkarte",
+    "kreditkartennummer",
+    "kartennummer",
+    "ec-karte",
+    "girocard",
+    "maestro",
+    "visa",
+    "mastercard",
+    "amex",
+]
+
 # Seconds to wait before the GLiNER model is loaded again after a failed attempt; the last
 # value then repeats.
 GLINER_RETRY_DELAYS = (60, 300, 1800, 3600)
@@ -315,6 +329,7 @@ def _build_engines() -> tuple[AnalyzerEngine, AnonymizerEngine]:
     if "de" in languages:
         for recognizer in GERMAN_RECOGNIZERS:
             analyzer.registry.add_recognizer(recognizer(supported_language="de"))
+        analyzer.registry.add_recognizer(CreditCardRecognizer(supported_language="de", context=GERMAN_CARD_CONTEXT))
     # The spaCy engine keeps the recognizer configuration built above: the German recognizers
     # stay active whenever the German spaCy model is installed, so it differs from the GLiNER
     # engine only by the missing zero-shot model.
