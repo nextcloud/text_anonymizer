@@ -521,6 +521,31 @@ def test_size_guard_skips_oversize_file_with_warning():
     assert nc.files.downloads == ["docs/small.txt"]
 
 
+def test_a_file_that_grew_past_the_limit_since_the_listing_is_skipped_when_it_is_read(monkeypatch, caplog):
+    """The listing saw the file under the limit; under the lock it is over: nothing is read or written."""
+    nc, docs = build_folder_tree([("docs/grows.txt", b"five!", "text/plain")])
+    monkeypatch.setenv(MAX_FILE_BYTES_ENV, "10")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    listing = nc.files.listdir
+
+    def listdir_then_the_file_grows(path):
+        nodes = listing(path)
+        nc.files.add_file("docs/grows.txt", b"five!" + b"x" * 6, "text/plain")  # 11 bytes, right after the listing
+        return nodes
+
+    nc.files.listdir = listdir_then_the_file_grows
+    with caplog.at_level(logging.WARNING, logger="batch"):
+        main.redact_folder_action(nc, action_info(docs, "dir"))
+    assert nc.notifications.created == [
+        ("Redacted text files in docs", "0 files processed, 0 redacted, 0 failed, 1 skipped.")
+    ]
+    assert nc.files.downloads == [] and nc.files.uploads == {}
+    assert [record.getMessage() for record in caplog.records if record.name == "batch"] == [
+        "Skipped docs/grows.txt: larger than 10 bytes"
+    ]
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
