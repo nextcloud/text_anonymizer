@@ -120,6 +120,7 @@ def build_engines(monkeypatch, *, gliner=None):
 
 def reset_engine_state():
     anonymizer._ENGINES = None
+    anonymizer._UNKNOWN_ENGINE_REPORTED = False
     anonymizer._ENGINE_STATE = (anonymizer.ENGINE_SPACY, None)
     anonymizer._NEXT_GLINER_ATTEMPT = None
     anonymizer._GLINER_RETRY_RUNNING = False
@@ -335,7 +336,10 @@ def test_missing_model_is_fetched_in_the_background_at_once(monkeypatch):
     monkeypatch.setattr(anonymizer, "GLINER_RETRY_DELAYS", (3600,))
     analyzer, _ = anonymizer._get_engines()
 
-    assert anonymizer.engine_state() == (anonymizer.ENGINE_SPACY, "FileNotFoundError: the model is not in the storage")
+    assert anonymizer.engine_state() == (
+        anonymizer.ENGINE_SPACY,
+        "FileNotFoundError: the model is not in the storage",
+    )
     assert "SpacyRecognizer" in recognizer_names(analyzer)
     wait_until(lambda: anonymizer.engine_state() == (anonymizer.ENGINE_GLINER, None))
     assert loads == [True, False]
@@ -450,6 +454,22 @@ def test_requested_engine_parsing(monkeypatch, value, expected):
     assert anonymizer._requested_engine() == expected
 
 
+def test_empty_engine_value_is_no_choice_and_needs_no_warning(monkeypatch, caplog):
+    """An empty value means the variable was not set: GLiNER is used without a warning about it."""
+    monkeypatch.setenv(anonymizer.ENGINE_ENV_VAR, "")
+    assert anonymizer._requested_engine() == anonymizer.ENGINE_GLINER
+    assert caplog.text == ""
+
+
+def test_an_unknown_engine_value_is_reported_once(monkeypatch, caplog):
+    """An unknown value is reported once per process, not at every download and every engine build."""
+    monkeypatch.setenv(anonymizer.ENGINE_ENV_VAR, "transformers")
+
+    assert [anonymizer._requested_engine() for _ in range(3)] == [anonymizer.ENGINE_GLINER] * 3
+    assert len(caplog.records) == 1
+
+
+@pytest.mark.spacy
 @pytest.mark.skipif(not ENGLISH_MODEL_INSTALLED, reason="the English spaCy model is not installed")
 def test_spacy_engine_detects_english_pii(monkeypatch):
     """The spaCy engine detects English PII end to end, without GLiNER and without network."""
@@ -458,6 +478,7 @@ def test_spacy_engine_detects_english_pii(monkeypatch):
     assert "PERSON: John Smith" in detected
 
 
+@pytest.mark.spacy
 @pytest.mark.skipif(not ENGLISH_MODEL_INSTALLED, reason="the English spaCy model is not installed")
 def test_gliner_failure_falls_back_to_working_spacy_detection(monkeypatch):
     """After a GLiNER load failure, detection still works through the real spaCy pipeline."""
