@@ -3,6 +3,7 @@
 
 """Redacted copies of text files: the size limit, the name of the copy and what is remembered about a copy."""
 
+import functools
 import json
 import logging
 import os
@@ -38,6 +39,7 @@ RedactFn = Callable[[str], str]
 COPY_LOCK = threading.Lock()
 
 
+@functools.cache
 def max_file_bytes() -> int:
     raw = os.environ.get(MAX_FILE_BYTES_ENV, "")
     if not raw:
