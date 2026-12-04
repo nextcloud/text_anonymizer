@@ -381,8 +381,8 @@ class HubDownloads:
 def test_the_retry_downloads_under_the_lock_of_the_init(monkeypatch, tmp_path):
     """The retry and the init share one download: nothing is fetched while the init downloads.
 
-    The init runs ``download_model``, which holds the download lock. The retry used to load the model from
-    the Hub beside it, through the real GLiNERRecognizer.
+    The init runs ``download_model``, which holds the download lock; the retry fetches through the same
+    function. The real GLiNERRecognizer is used, so that its load goes where it fetches.
     """
     import gliner.model
     import huggingface_hub
@@ -490,7 +490,7 @@ def test_missing_model_is_fetched_in_the_background_at_once(monkeypatch):
 NRP_DATE_TEXT = "Maria Weber is a British citizen of Muslim faith who supports the Labour Party and will visit us next Tuesday."
 
 
-def fake_gliner_model(monkeypatch, canned):
+def fake_gliner_model(monkeypatch, canned, score=0.9):
     """Stand in for the loaded GLiNER model: it returns a span for every label it is asked for."""
     from presidio_analyzer.predefined_recognizers.ner import gliner_recognizer
 
@@ -500,7 +500,13 @@ def fake_gliner_model(monkeypatch, canned):
         def predict_entities(self, text, labels, **kwargs):
             FakeModel.asked.append(list(labels))
             return [
-                {"start": text.index(value), "end": text.index(value) + len(value), "text": value, "label": label, "score": 0.9}
+                {
+                    "start": text.index(value),
+                    "end": text.index(value) + len(value),
+                    "text": value,
+                    "label": label,
+                    "score": score,
+                }
                 for label, value in canned
                 if label in labels and value in text
             ]
@@ -527,6 +533,22 @@ def test_gliner_is_asked_for_nrp_and_date_labels(monkeypatch):
     assert {"nationality", "religion", "political group", "date", "time"} <= set(asked_en)
     # The Presidio names of the two types are never sent as raw labels.
     assert not {"NRP", "DATE_TIME"} & set(asked_en)
+
+
+def test_an_iban_has_the_label_presidio_gives_it(monkeypatch):
+    """GLiNER names an IBAN as Presidio's IbanRecognizer does, so one value never gets two labels.
+
+    The model may label the word "IBAN" together with the number, a span that contains the recognizer's.
+    """
+    fake_gliner_model(monkeypatch, [("iban", "IBAN: DE89370400440532013000")], score=1.0)
+    analyzer, _ = build_engines(monkeypatch)
+    text = "IBAN: DE89370400440532013000"
+
+    labels = {result.entity_type for result in anonymizer._analyze(analyzer, text, "en", None)}
+
+    assert labels == {"IBAN_CODE"}
+    assert anonymizer.detect_pii(text) == "IBAN_CODE: IBAN: DE89370400440532013000"
+    assert anonymizer.redact_text(text) == "<IBAN_CODE>"
 
 
 def test_gliner_engine_keeps_spacy_ner_for_nrp_and_date_time_only(monkeypatch):

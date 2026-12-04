@@ -57,7 +57,7 @@ GLINER_ENTITY_MAPPING = {
     "fax number": "PHONE_NUMBER",
     "email": "EMAIL_ADDRESS",
     "email address": "EMAIL_ADDRESS",
-    "iban": "IBAN",
+    "iban": "IBAN_CODE",
     "credit card number": "CREDIT_CARD",
     "bank account number": "BANK_ACCOUNT",
     "ip address": "IP_ADDRESS",
