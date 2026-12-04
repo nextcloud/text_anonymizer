@@ -349,10 +349,13 @@ def redact_file_copy(
 ) -> str | None:
     """Write a redacted copy of ``node`` next to the original and return the copy's path.
 
-    Returns ``None`` when a copy is up to date by then. The check runs under the lock of the original, because
-    another action may have written the copy since ``node`` was found: against a new listing and a new record,
-    or, when ``copies`` is the index of the listing that found ``node``, only if the first free path is no longer
-    the one that index announces, i.e. if a copy appeared since.
+    Returns ``None`` when a copy is up to date by then. Everything that decides is read under the lock of the
+    original, as another action on the file may have happened since ``node`` was found and while the lock was
+    waited for: the record as it is now, which the new copy is added to, and the file itself, so that the record
+    carries the etag of the content that is copied. Without ``copies`` the folder is listed to find the copies of
+    the file, and the file is taken from that listing. With ``copies``, the index of the listing that found
+    ``node`` (a folder run), the file is looked up again, and the folder is listed again only if a copy appeared
+    since, i.e. if the first free path is no longer the one that index announces.
 
     Raises ``OversizeFileError`` when the file is over ``max_bytes`` (the configured limit by default), as it was
     given or as it is found under the lock: nothing is read then.
@@ -370,10 +373,13 @@ def redact_file_copy(
                 return None
             copy_path = redacted_copy_path(nc, node.user_path)
         else:
+            # The listing of a folder run can be a while ago: the file as it is now decides whether a copy is up
+            # to date and which etag the new copy is recorded with.
+            node = nc.files.by_path(node.user_path)
             copy_path = redacted_copy_path(nc, node.user_path)
             taken = {copy.user_path for copy in copies.get(node.user_path, [])}
             if copy_path != _free_copy_path(node.user_path, taken.__contains__):
-                # A copy appeared since the listing: decide again, on the folder and the record as they are now.
+                # A copy appeared since the listing: decide again, on the folder as it is now.
                 copies = redacted_copies_by_original(nc.files.listdir(posixpath.dirname(node.user_path)))
                 if redacted_copy_is_fresh(node, copies, record):
                     return None
