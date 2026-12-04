@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -46,6 +47,13 @@ class FakeNC:
         if self.failures:
             raise self.failures.pop(0)
         return self.state
+
+
+@pytest.fixture
+def fresh_start(monkeypatch):
+    """A process that has just started: no init received yet, and the app not marked ready."""
+    monkeypatch.setattr(main, "APP_ENABLED", threading.Event())
+    monkeypatch.setattr(main, "INIT_RECEIVED", threading.Event())
 
 
 @pytest.fixture
@@ -182,14 +190,16 @@ def test_init_completes_even_when_the_download_fails(monkeypatch, caplog):
     assert "could not be downloaded" in caplog.text
 
 
-def test_init_endpoint_answers_at_once_and_downloads_in_the_background():
+def test_init_endpoint_answers_at_once_and_downloads_in_the_background(monkeypatch):
     """The download is a background task, as in the default init handler of nc_py_api."""
+    monkeypatch.setattr(main, "INIT_RECEIVED", threading.Event())
     background_tasks = BackgroundTasks()
     nc = FakeNC()
 
     response = asyncio.run(main.init(background_tasks, nc))
 
     assert response.body == b"{}"
+    assert main.INIT_RECEIVED.is_set()
     assert len(background_tasks.tasks) == 1
 
 
@@ -222,9 +232,8 @@ def test_the_start_of_the_app_hands_the_enabled_state_to_the_background(monkeypa
     assert started.wait(5)
 
 
-def test_an_enabled_app_is_ready_for_its_tasks_and_finishes_the_download_at_its_start(monkeypatch):
-    """An enabled app serves its tasks and its model is made ready: AppAPI sends its init once."""
-    monkeypatch.setattr(main, "APP_ENABLED", threading.Event())
+def test_an_enabled_app_is_ready_for_its_tasks_and_finishes_the_download_at_its_start(fresh_start, monkeypatch):
+    """A start without an init serves its tasks and its model is made ready: AppAPI sends its init once."""
     downloads = []
 
     def download_model(on_progress):
@@ -239,6 +248,56 @@ def test_an_enabled_app_is_ready_for_its_tasks_and_finishes_the_download_at_its_
     assert main.APP_ENABLED.is_set()
     assert downloads == [1]
     assert nc.status == [(50, ""), (100, "")]
+
+
+def test_a_start_does_nothing_while_this_process_installs_the_app(monkeypatch):
+    """The init's own task and the enabled handler own an installation of this process.
+
+    AppAPI enables the app before it posts the init, so the enabled state is set while the init's task still
+    downloads. A start that acted then marked the app ready before its task types were registered, and its
+    download task reported a second 100 % behind their registration.
+    """
+    monkeypatch.setattr(main, "APP_ENABLED", threading.Event())
+    downloads = []
+    monkeypatch.setattr(main, "download_model", lambda on_progress: downloads.append(1))
+    # AppAPI dispatched the init to this process; its task is downloading.
+    asyncio.run(main.init(BackgroundTasks(), FakeNC()))
+    nc = FakeNC(state=1)
+
+    main.resume_init(nc)
+
+    assert downloads == []
+    assert nc.status == []
+    assert not main.APP_ENABLED.is_set()
+
+
+def test_a_task_that_finds_a_download_running_waits_for_it_and_reports_nothing(monkeypatch):
+    """The init AppAPI sends and the start of an enabled app may ask together; AppAPI hears of one download.
+
+    AppAPI enables the app right before it posts the init, so a start that reads the state in between downloads
+    first; the init's task then waits for that download and does not report a second time.
+    """
+    entered, release = threading.Event(), threading.Event()
+
+    def download_model(on_progress):
+        entered.set()
+        assert release.wait(10)
+        on_progress(50)
+
+    monkeypatch.setattr(main, "download_model", download_model)
+    starter, joiner = FakeNC(), FakeNC()
+    first = threading.Thread(target=main.download_model_task, args=(starter,))
+    first.start()
+    assert entered.wait(10)
+    second = threading.Thread(target=main.download_model_task, args=(joiner,))
+    second.start()
+    time.sleep(0.3)
+    release.set()
+    first.join(10)
+    second.join(10)
+
+    assert starter.status == [(50, ""), (100, "")]
+    assert joiner.status == []
 
 
 @pytest.mark.parametrize(
@@ -263,9 +322,8 @@ def test_a_disabled_or_unregistered_app_does_nothing(monkeypatch, nc):
     assert not main.APP_ENABLED.is_set()
 
 
-def test_the_enabled_state_is_asked_again_while_nextcloud_does_not_answer(monkeypatch, caplog):
+def test_the_enabled_state_is_asked_again_while_nextcloud_does_not_answer(fresh_start, monkeypatch, caplog):
     """A start while Nextcloud is down asks again until it answers: a failed request is not a disabled app."""
-    monkeypatch.setattr(main, "APP_ENABLED", threading.Event())
     monkeypatch.setattr(main, "ENABLED_STATE_RETRY_DELAYS", (0, 0))
     downloads = []
     monkeypatch.setattr(main, "download_model", lambda on_progress: downloads.append(1))
@@ -280,7 +338,7 @@ def test_the_enabled_state_is_asked_again_while_nextcloud_does_not_answer(monkey
     assert len(caplog.records) == 2
 
 
-def test_an_installed_app_with_a_complete_model_downloads_nothing(monkeypatch, downloads):
+def test_an_installed_app_with_a_complete_model_downloads_nothing(fresh_start, downloads):
     """A start with the model in place costs no download: 100 % is reported once, which AppAPI ignores."""
     downloads.storage_model_complete = True
     nc = FakeNC(state=1)
@@ -291,7 +349,7 @@ def test_an_installed_app_with_a_complete_model_downloads_nothing(monkeypatch, d
     assert all(options.get("local_files_only") for _, options in downloads.snapshot)
 
 
-def test_resume_init_reports_the_progress_and_never_raises(monkeypatch, caplog):
+def test_resume_init_reports_the_progress_and_never_raises(fresh_start, monkeypatch, caplog):
     """The download of a resumed init reports to AppAPI as the init does, and a start survives its failure."""
     def download_model(on_progress):
         on_progress(40)

@@ -151,14 +151,37 @@ APP.mount("/img", StaticFiles(directory=Path(__file__).parent.parent / "img"), n
 ENABLED_STATE_RETRY_DELAYS = (5, 30, 60)
 # The endpoint behind nc_py_api's ``enabled_state``, which is False when the request fails.
 EX_APP_STATE_PATH = "/ocs/v1.php/apps/app_api/ex-app/state"
+# Set by ``init`` when AppAPI dispatches the init to this process.
+INIT_RECEIVED = threading.Event()
+# One download of the model at a time per process, with one report to AppAPI: the init AppAPI sends and the start
+# of an enabled app may ask together, and the task that finds a download running waits for its end and reports
+# nothing. ``_DOWNLOAD_RUNNING`` is read and written under the condition's lock only.
+_MODEL_DOWNLOAD = threading.Condition()
+_DOWNLOAD_RUNNING = False
 
 
 def download_model_task(nc: NextcloudApp) -> None:
     """Download the GLiNER model while AppAPI initialises the app, so that no task waits for it.
 
-    A failed download does not fail the installation: texts are analyzed with the spaCy detection
-    engine until the model is loaded.
+    A failed download does not fail the installation: texts are analyzed with the spaCy detection engine until
+    the model is loaded. A task that finds a download of this process running waits for it and reports nothing.
     """
+    global _DOWNLOAD_RUNNING
+    with _MODEL_DOWNLOAD:
+        if _DOWNLOAD_RUNNING:
+            _MODEL_DOWNLOAD.wait_for(lambda: not _DOWNLOAD_RUNNING)
+            return
+        _DOWNLOAD_RUNNING = True
+    try:
+        _download_and_report(nc)
+    finally:
+        with _MODEL_DOWNLOAD:
+            _DOWNLOAD_RUNNING = False
+            _MODEL_DOWNLOAD.notify_all()
+
+
+def _download_and_report(nc: NextcloudApp) -> None:
+    """Download the model, report its progress to AppAPI and 100 % at the end, whether or not it succeeded."""
     try:
         download_model(lambda percent: nc.set_init_status(min(int(percent), 99)))
     except Exception as e:
@@ -167,12 +190,13 @@ def download_model_task(nc: NextcloudApp) -> None:
 
 
 def enabled_state(nc: NextcloudApp) -> bool:
-    """The enabled state of the app, asked for until Nextcloud answers; False for an app that is not registered.
+    """The enabled state of the app, asked for until Nextcloud answers; False for a disabled app.
 
     A container that starts while Nextcloud is down, as after a reboot of the host, would otherwise take the
     failed request for a disabled app and never serve a task, as nc_py_api's ``enabled_state`` is False in
-    both cases. ``ocs`` raises instead: the answer that the app is not registered is final, and a connection
-    that fails, a timeout, an HTTP error or a body that is no JSON is asked again after a pause.
+    both cases. ``ocs`` raises instead: a connection that fails, a timeout, an HTTP error or a body that is no
+    JSON is asked again after a pause. AppAPI answers 401 for an app that is not registered, so a container
+    that starts before its registration keeps asking; a 404 would be final.
     """
     failures = 0
     while True:
@@ -188,16 +212,18 @@ def enabled_state(nc: NextcloudApp) -> bool:
 
 
 def resume_init(nc: NextcloudApp) -> None:
-    """Enable the app if AppAPI says so, then finish the download of the model if a restart cut the init short.
+    """Mark the app ready and finish the download of the model, unless this process is the one AppAPI initialises.
 
-    AppAPI sends its init once, at the registration or the update, so a restart during the download left the
-    app at that progress for good. It marks an app enabled before it dispatches the init, so the state is set
-    when a first install or an update is cut short too; a disabled or unregistered app does nothing. For an
-    enabled app the model is checked in the storage, which costs no network when it is complete, and downloaded
-    again when it is not. The progress goes to AppAPI as during the init, and the final 100 % is what finishes an
-    init that was cut short after the download; AppAPI ignores it when the init was over already.
+    AppAPI sends its init once, at the registration or the update, so a restart of the container during the
+    download left the app at that progress for good. It marks an app enabled before it dispatches the init, so
+    the state is also set while the init of this process runs: then its own task reports the progress and the
+    final 100 %, and the enabled handler registers the task types and marks the app ready, so the start stands
+    back. A disabled or unregistered app does nothing. Otherwise the model is checked in the storage, which costs
+    no network when it is complete, and downloaded again when it is not; the progress goes to AppAPI as during
+    the init, and the final 100 % is what finishes an init that was cut short after the download; AppAPI ignores
+    it when the init was over already.
     """
-    if not enabled_state(nc):
+    if not enabled_state(nc) or INIT_RECEIVED.is_set():
         return
     APP_ENABLED.set()
     try:
@@ -208,6 +234,7 @@ def resume_init(nc: NextcloudApp) -> None:
 
 @APP.post("/init")
 async def init(background_tasks: BackgroundTasks, nc: Annotated[NextcloudApp, Depends(nc_app)]):
+    INIT_RECEIVED.set()
     background_tasks.add_task(download_model_task, nc)
     return JSONResponse(content={})
 
