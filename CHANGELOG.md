@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - "Pseudonymize text" file action for text files, which applies the `reversible` mode of the redact task to a file and
   saves a pseudonymized copy next to the original, together with the mapping from its placeholders to the original
   values in a JSON file beside it.
+- The GLiNER model as the default detection engine, with the spaCy engine as a fallback. The model, about 1.2 GB, is
+  downloaded while the app is initialized and kept in its persistent storage.
 
 ### Changed
 
