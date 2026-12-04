@@ -52,13 +52,14 @@ class FakeFiles:
         self._next_id = 1000
         self._next_etag = 0
 
-    def add_dir(self, user_path: str) -> FsNode:
+    def add_dir(self, user_path: str, permissions: str = "RGDNVCK") -> FsNode:
         dir_path = user_path.rstrip("/") + "/"
         node = FsNode(
             f"files/admin/{dir_path}",
             fileid=self._next_id,
             file_id=self._full_id(self._next_id),
             mimetype="httpd/unix-directory",
+            permissions=permissions,
         )
         self._next_id += 1
         self.nodes[dir_path] = node
@@ -677,6 +678,35 @@ def test_redact_file_runs_twice_on_one_file_writes_one_copy_and_tells_the_second
         ("Redacted copy of notes.txt saved as notes (redacted).txt", ""),
         ("A redacted copy of notes.txt is already up to date", ""),
     ]
+
+
+def test_folder_action_does_not_start_where_no_copy_can_be_written(monkeypatch, caplog):
+    """A folder in which no file can be created is refused before the first download: one notification, one log line."""
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs", permissions="SGDN")
+    nc.files.add_file("docs/a.txt", b"one", "text/plain")
+    nc.files.add_file("docs/b.txt", b"two", "text/plain")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    with caplog.at_level(logging.WARNING, logger="main"):
+        main.process_files("admin", [action_info(docs, "folder")], main.redact_file_or_folder)
+    assert nc.files.downloads == []
+    assert nc.files.uploads == {}
+    assert nc.notifications.created == [
+        ("Could not redact text files in docs", "No file can be created in this folder, so no redacted copy can be written.")
+    ]
+    assert "Not redacting docs/: no file can be created in this folder" in caplog.text
+
+
+def test_folder_action_runs_where_a_copy_can_be_written(monkeypatch):
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs", permissions="RGDNVCK")
+    nc.files.add_file("docs/a.txt", b"one", "text/plain")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    main.process_files("admin", [action_info(docs, "folder")], main.redact_file_or_folder)
+    assert list(nc.files.uploads) == ["docs/a (redacted).txt"]
+    assert [subject for subject, _message in nc.notifications.created] == ["Redacted text files in docs"]
 
 
 def test_files_action_accepts_the_folder_file_type(monkeypatch):
