@@ -247,6 +247,8 @@ class FileResult:
 class BatchReport:
     folder_name: str
     results: list[FileResult] = field(default_factory=list)
+    """Subfolders that could not be listed; their files are not part of the results."""
+    unreadable_folders: list[FsNode] = field(default_factory=list)
 
     def _with_status(self, status: str) -> list[FileResult]:
         return [result for result in self.results if result.status == status]
@@ -269,24 +271,33 @@ class BatchReport:
 
     @property
     def found_any(self) -> bool:
-        return bool(self.results)
+        return bool(self.results or self.unreadable_folders)
 
 
 def collect_text_files(
     nc: NextcloudApp, folder: FsNode, max_bytes: int
-) -> tuple[list[FsNode], list[FileResult], dict[str, list[FsNode]]]:
-    """Recursively collect text files under ``folder`` as ``(processable, oversize-skipped, redacted-copies)``.
+) -> tuple[list[FsNode], list[FileResult], dict[str, list[FsNode]], list[FsNode]]:
+    """Recursively collect text files under ``folder`` as ``(processable, oversize-skipped, redacted-copies, unreadable)``.
 
     Non-text files are ignored outright; text files over ``max_bytes`` are reported so each can be warned about.
-    ``redacted-copies`` holds every redacted copy found, keyed by the path of its original.
+    ``redacted-copies`` holds every redacted copy found, keyed by the path of its original. ``unreadable`` holds the
+    subfolders that could not be listed; their files are left out. An error on ``folder`` itself propagates.
     """
     files: list[FsNode] = []
     oversize: list[FileResult] = []
     copies: dict[str, list[FsNode]] = {}
+    unreadable: list[FsNode] = []
     folders = [folder]
     while folders:
         current = folders.pop()
-        nodes = nc.files.listdir(current)
+        try:
+            nodes = nc.files.listdir(current)
+        except NextcloudException as e:
+            if current is folder:
+                raise
+            LOGGER.warning("Skipped %s: the folder could not be listed (%s)", current.user_path, e)
+            unreadable.append(current)
+            continue
         for original, found in redacted_copies_by_original(nodes).items():
             copies.setdefault(original, []).extend(found)
         for node in nodes:
@@ -301,7 +312,7 @@ def collect_text_files(
                     LOGGER.warning("Skipped %s: %s", node.user_path, reason)
     files.sort(key=lambda node: node.user_path)
     oversize.sort(key=lambda result: result.node.user_path)
-    return files, oversize, copies
+    return files, oversize, copies, unreadable
 
 
 def redact_file_copy(
@@ -375,11 +386,8 @@ def redact_folder(
     if redact is None:
         redact = redact_text
     limit = max_file_bytes() if max_bytes is None else max_bytes
-    files, oversize, copies = collect_text_files(nc, folder, limit)
-    report = BatchReport(
-        folder_name=folder.name,
-        results=oversize,
-    )
+    files, oversize, copies, unreadable = collect_text_files(nc, folder, limit)
+    report = BatchReport(folder_name=folder.name, results=oversize, unreadable_folders=unreadable)
     # Every original needs its record, also one with no copy in this folder: another user may hold a current copy.
     try:
         records = copy_records(nc, [node for node in files if not is_redacted_copy(node.user_path)])
