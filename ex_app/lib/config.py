@@ -35,9 +35,10 @@ LOGGER = logging.getLogger("text_anonymizer.config")
 DEFAULT_SCORE_THRESHOLD = 0.5
 
 ENV_SCORE_THRESHOLD = "TEXT_ANONYMIZER_SCORE_THRESHOLD"
+ENV_IGNORED_ENTITY_TYPES = "TEXT_ANONYMIZER_IGNORED_ENTITY_TYPES"
 
 #: The oc_appconfig_ex keys the declarative settings form writes (one per knob).
-ADMIN_CONFIG_KEYS = (ENV_SCORE_THRESHOLD,)
+ADMIN_CONFIG_KEYS = (ENV_SCORE_THRESHOLD, ENV_IGNORED_ENTITY_TYPES)
 
 
 def _parse_score_threshold(raw: str) -> float | None:
@@ -60,6 +61,15 @@ def _parse_layered_threshold(raw: str, owner: str) -> float | None:
     return threshold
 
 
+def parse_ignored_entity_types(raw: str) -> frozenset[str]:
+    """Split a comma-separated entity-type list, dropping empty items.
+
+    Presidio entity types are uppercase by convention (``PERSON``, ``URL``, ...), so items
+    are normalized; whitespace around separators is ignored.
+    """
+    return frozenset(item.strip().upper() for item in raw.split(",") if item.strip())
+
+
 @dataclass(frozen=True)
 class Settings:
     """Resolved detection knobs; see the module docstring for the precedence order.
@@ -70,6 +80,7 @@ class Settings:
     """
 
     score_threshold: float | None = None
+    ignored_entity_types: frozenset[str] = frozenset()
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -84,6 +95,7 @@ class Settings:
         raw = env.get(ENV_SCORE_THRESHOLD)
         return cls(
             score_threshold=_parse_layered_threshold(raw, "environment") if raw else None,
+            ignored_entity_types=parse_ignored_entity_types(env.get(ENV_IGNORED_ENTITY_TYPES, "")),
         )
 
 
@@ -110,15 +122,20 @@ def forget_cached() -> None:
 def apply_admin_config(base: Settings, values: Mapping[str, str]) -> Settings:
     """Layer admin-saved appconfig values over ``base``.
 
-    A value set on the server wins; an unset or empty key keeps the lower level. Invalid values fail soft to
-    the lower level with a warning naming the key, logged once per value, so an admin typo can never break task
-    processing. Each value is parsed once per value and process, so that no task repeats the work or the warnings
-    of the one before.
+    A value set on the server replaces the lower level as a whole: a list with some valid entries
+    replaces the lower list with those entries alone. An unset, empty or blank key keeps the lower
+    level, and so does a value that holds nothing valid, such as only commas: a warning names the
+    key then, once per value, so an admin typo can never break task processing or drop the settings
+    of the environment. Each value is parsed once per value and process, so that no task repeats the
+    work or the warnings of the one before.
     """
     overrides: dict[str, object] = {}
     raw = _admin_value(values, ENV_SCORE_THRESHOLD)
     if raw and (threshold := _admin_threshold(raw)) is not None:
         overrides["score_threshold"] = threshold
+    raw = values.get(ENV_IGNORED_ENTITY_TYPES)
+    if raw is not None and raw.strip():
+        overrides["ignored_entity_types"] = parse_ignored_entity_types(raw)
     return replace(base, **overrides) if overrides else base
 
 
@@ -126,12 +143,14 @@ def apply_admin_config(base: Settings, values: Mapping[str, str]) -> Settings:
 def filter_results(results: list[RecognizerResult], text: str, settings: Settings) -> list[RecognizerResult]:
     """Drop results the settings suppress, keeping order.
 
-    A score threshold drops low-scoring results only when the threshold itself is set (see
-    :class:`Settings`).
+    A result is dropped when its entity type is ignored; a score threshold drops low-scoring
+    results only when the threshold itself is set (see :class:`Settings`).
     """
     kept = []
     for result in results:
         if settings.score_threshold is not None and result.score < settings.score_threshold:
+            continue
+        if result.entity_type in settings.ignored_entity_types:
             continue
         kept.append(result)
     return kept
