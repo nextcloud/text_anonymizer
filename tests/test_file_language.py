@@ -56,8 +56,8 @@ class IdentifierAnalyzer:
     def get_supported_entities(self, language=None):
         return sorted(self.entities[language])
 
-    def analyze(self, text, language, entities=None):
-        self.calls.append((language, entities))
+    def analyze(self, text, language, entities=None, score_threshold=None):
+        self.calls.append((language, entities, score_threshold))
         return [
             RecognizerResult(kind, text.index(value), text.index(value) + len(value), 1.0)
             for value, kind in self.found.items()
@@ -81,7 +81,11 @@ def test_identifiers_of_another_language_are_redacted_in_a_file(analyzer):
     assert "<DE_PASSPORT>" in redacted
     assert "<DE_SOCIAL_SECURITY>" in redacted
     assert "<PERSON>" in redacted
-    assert analyzer.calls == [("en", None), ("de", ["DE_PASSPORT", "DE_SOCIAL_SECURITY"])]
+    # The other language's pass asks for a minimum score; the text's own language keeps Presidio's default.
+    assert analyzer.calls == [
+        ("en", None, None),
+        ("de", ["DE_PASSPORT", "DE_SOCIAL_SECURITY"], anonymizer.FOREIGN_MIN_SCORE),
+    ]
 
 
 def test_without_the_identifiers_of_other_languages_the_letter_keeps_them(analyzer):
@@ -90,7 +94,37 @@ def test_without_the_identifiers_of_other_languages_the_letter_keeps_them(analyz
 
     for identifier in GERMAN_IDENTIFIERS:
         assert identifier in redacted
-    assert analyzer.calls == [("en", None)]
+    assert analyzer.calls == [("en", None, None)]
+
+
+@pytest.mark.parametrize(
+    ("text", "language", "entity", "kept"),
+    [
+        # Any 8 to 17 digits is a US bank account number for Presidio, at 0.05; a letter and digits a driver's
+        # licence at 0.3. Neither is an identifier of the other language in a German text.
+        ("Bestellnummer 12345678", "de", "US_BANK_NUMBER", False),
+        ("Referenz: 123456789012", "de", "US_BANK_NUMBER", False),
+        ("Führerscheinnummer: B1234567", "de", "US_DRIVER_LICENSE", False),
+        # A pattern of the strength Presidio calls medium passes at exactly 0.5, and a checksum gives 1.0.
+        ("Sozialversicherung 536-90-4399", "de", "US_SSN", True),
+        ("Tax ID: 26954327001", "en", "DE_TAX_ID", True),
+    ],
+)
+def test_the_other_languages_identifiers_need_a_minimum_score(monkeypatch, text, language, entity, kept):
+    """A number of the other language counts only from a medium pattern or a passed checksum.
+
+    Runs with the real recognizers of both languages and no NLP model.
+    """
+    from test_engine import build_engines, reset_engine_state
+
+    monkeypatch.setenv(anonymizer.ENGINE_ENV_VAR, anonymizer.ENGINE_SPACY)
+    build_engines(monkeypatch, german_model=True)
+    try:
+        redacted = anonymizer.redact_text(text, language=language, foreign_identifiers=True)
+    finally:
+        reset_engine_state()
+
+    assert (f"<{entity}>" in redacted) is kept
 
 
 def test_an_identifier_the_text_language_found_keeps_its_type(monkeypatch):
@@ -101,7 +135,7 @@ def test_an_identifier_the_text_language_found_keeps_its_type(monkeypatch):
         entities = {"en": {"PERSON", "US_BANK_NUMBER"}, "de": {"PERSON", "DE_TAX_ID"}}
         found = {tax_id: "US_BANK_NUMBER"}
 
-        def analyze(self, text, language, entities=None):
+        def analyze(self, text, language, entities=None, score_threshold=None):
             kind = "DE_TAX_ID" if language == "de" else "US_BANK_NUMBER"
             return [RecognizerResult(kind, text.index(tax_id), text.index(tax_id) + len(tax_id), 1.0)]
 
@@ -123,7 +157,7 @@ def test_an_identifier_scored_higher_than_what_the_text_language_found_wins(monk
     class GuessingAnalyzer(IdentifierAnalyzer):
         entities = {"en": {"PERSON", "UUID"}, "de": {"PERSON", "DE_PASSPORT"}}
 
-        def analyze(self, text, language, entities=None):
+        def analyze(self, text, language, entities=None, score_threshold=None):
             if identifier not in text:
                 return []
             kind, score = ("UUID", 0.5) if language == "en" else ("DE_PASSPORT", 1.0)

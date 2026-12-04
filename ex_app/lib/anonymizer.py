@@ -146,6 +146,12 @@ _KEEP_OPERATORS = {"DEFAULT": OperatorConfig("keep")}
 NON_IDENTIFYING_TYPES = frozenset({"DATE_TIME", "URL"})
 # Analysis time grows faster than text length, and spaCy rejects texts over 1,000,000 characters.
 CHUNK_SIZE = 10_000
+# The lowest score at which a match of the other language's recognizers counts. Presidio scores a pattern
+# with its strength and returns everything above 0, so any 8 to 17 digits is a US bank account number at
+# 0.05. A pattern of the other language counts from the strength Presidio calls "medium" on, or when a
+# context word of its recognizer lifts it there; a checksum gives 1.0. The text's own language keeps
+# Presidio's default, as its context words are in the text.
+FOREIGN_MIN_SCORE = 0.5
 
 
 def _requested_engine() -> str:
@@ -509,7 +515,9 @@ def _analyze_chunks(
             if entities:
                 results += [
                     result
-                    for result in analyzer.analyze(text=text[start:end], language=other, entities=entities)
+                    for result in analyzer.analyze(
+                        text=text[start:end], language=other, entities=entities, score_threshold=FOREIGN_MIN_SCORE
+                    )
                     if all(result.score > found.score for found in results if result.intersects(found))
                 ]
         if on_progress:
@@ -544,7 +552,8 @@ def _analyze(
     The language is resolved against the analyzer's supported languages, so a request for an
     unsupported language falls back to English instead of failing the task. With
     ``foreign_identifiers``, every other supported language adds the identifiers that only its
-    recognizers know, except over a span that the text's own language found at least as confidently.
+    recognizers know, from ``FOREIGN_MIN_SCORE`` on, except over a span that the text's own language
+    found at least as confidently.
     """
     results = []
     for start, _, chunk_results in _analyze_chunks(analyzer, text, language, on_progress, foreign_identifiers):
