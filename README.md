@@ -36,6 +36,9 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
   saves a pseudonymized copy next to the original, e.g. `notes (pseudonymized).txt`, together with the mapping from its
   placeholders to the original values in a JSON file beside it, `notes (pseudonymized).txt.mapping.json`. The mapping
   holds the original values, so keep it as private as the original and do not share it with the copy.
+- **Files larger than 10 MiB are skipped**, as redacting a file of that size takes minutes. The "Redact text"
+  action says so in its notification. The limit is the environment variable `TEXT_ANONYMIZER_MAX_FILE_BYTES` of
+  the app, in bytes; its default is `10485760`.
 - **Detects Presidio's built-in entity types**, such as names, email addresses, phone numbers, locations, dates,
   credit card numbers, IBANs, IP addresses, URLs and several country-specific ID numbers. See Presidio's
   [list of supported entities](https://presidio.dataprivacystack.org/supported_entities/).
