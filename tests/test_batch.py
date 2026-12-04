@@ -335,6 +335,37 @@ def test_partial_failure_names_failed_file_and_keeps_other_copies():
     assert len(nc.files.uploads) == 2
 
 
+def test_batch_summary_notification_counts_and_no_file_names():
+    """The notification counts; it does not list files, as a long list would grow with every skipped file."""
+    nc, docs = build_folder_tree(
+        [
+            ("docs/01-good.txt", b"one", "text/plain"),
+            ("docs/02-bad.txt", b"\xff not utf-8", "text/plain"),
+            ("docs/03-huge.txt", b"x" * 100, "text/plain"),
+        ]
+    )
+    report = redact_folder(nc, docs, redact=fake_redact, max_bytes=50)
+    main.notify_batch_summary(nc, report)
+    assert len(nc.notifications.created) == 1
+    subject, message = nc.notifications.created[0]
+    assert subject == "Redacted text files in docs"
+    assert message == "2 files processed, 1 redacted, 1 failed, 1 skipped."
+
+
+def test_folder_batch_logs_each_oversize_file(caplog):
+    """The notification no longer names the skipped files, so the log names each one with its reason."""
+    nc, docs = build_folder_tree(
+        [
+            ("docs/small.txt", b"ok", "text/plain"),
+            ("docs/huge.txt", b"x" * 100, "text/plain"),
+        ]
+    )
+    with caplog.at_level(logging.WARNING, logger="batch"):
+        redact_folder(nc, docs, redact=fake_redact, max_bytes=50)
+    assert "Skipped docs/huge.txt: larger than 50 bytes" in caplog.text
+    assert "docs/small.txt" not in caplog.text
+
+
 def test_size_guard_skips_oversize_file_with_warning():
     nc, docs = build_folder_tree(
         [
