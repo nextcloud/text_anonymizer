@@ -140,8 +140,12 @@ def download_model(on_progress: Callable[[float], None]) -> bool:
     return True
 
 
-def _build_gliner_recognizer() -> GLiNERRecognizer:
-    """The GLiNER recognizer of English; its constructor loads the model."""
+def _build_gliner_recognizer(download: bool = False) -> GLiNERRecognizer:
+    """The GLiNER recognizer of English; its constructor loads the model.
+
+    The model is read from the storage only, so that no request waits for a download. With ``download``
+    it is fetched from the Hub when it is missing there, which only the background retry does.
+    """
     return GLiNERRecognizer(
         supported_language="en",
         model_name=GLINER_MODEL,
@@ -150,6 +154,7 @@ def _build_gliner_recognizer() -> GLiNERRecognizer:
         multi_label=True,
         map_location="cpu",
         cache_dir=model_cache_dir(),
+        local_files_only=not download,
     )
 
 
@@ -210,6 +215,10 @@ def _schedule_gliner_retry(error: Exception) -> None:
         # Without the gliner package no attempt can succeed.
         _NEXT_GLINER_ATTEMPT = None
         return
+    if isinstance(error, FileNotFoundError):
+        # The model is not in the storage. Fetching it is the first attempt, which is due at once.
+        _NEXT_GLINER_ATTEMPT = (time.monotonic(), 0)
+        return
     index = 0 if _NEXT_GLINER_ATTEMPT is None else min(_NEXT_GLINER_ATTEMPT[1] + 1, len(GLINER_RETRY_DELAYS) - 1)
     _NEXT_GLINER_ATTEMPT = (time.monotonic() + GLINER_RETRY_DELAYS[index], index)
 
@@ -235,11 +244,14 @@ def _start_gliner_retry() -> None:
 
 
 def _retry_gliner(fallback: tuple[AnalyzerEngine, AnonymizerEngine]) -> None:
-    """Load the GLiNER model while requests keep using the fallback, then replace it in one step."""
+    """Load the GLiNER model while requests keep using the fallback, then replace it in one step.
+
+    This is the only place that may fetch the model from the Hub.
+    """
     global _NEXT_GLINER_ATTEMPT, _ENGINE_STATE, _GLINER_RETRY_RUNNING, _ENGINES
     fallback_analyzer, anonymizer_engine = fallback
     try:
-        recognizer = _build_gliner_recognizer()
+        recognizer = _build_gliner_recognizer(download=True)
         # A new analyzer over the loaded spaCy models: a request that already holds the fallback
         # analyzer finishes with it, and no recognizer is removed from an analyzer in use.
         kept = [r for r in fallback_analyzer.registry.recognizers if r.name != "SpacyRecognizer"]
