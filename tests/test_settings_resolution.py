@@ -16,6 +16,7 @@ import config
 import main
 from config import (
     ADMIN_CONFIG_KEYS,
+    ENV_IGNORED_ENTITY_TYPES,
     ENV_SCORE_THRESHOLD,
     Settings,
 )
@@ -91,9 +92,9 @@ def test_a_warning_about_the_environment_is_logged_once_not_on_every_task(monkey
 @pytest.mark.parametrize("resolve", [resolve_task, resolve_action], ids=["task", "action"])
 def test_admin_values_are_layered_over_the_environment(resolve, monkeypatch):
     monkeypatch.setenv(ENV_SCORE_THRESHOLD, "0.7")
-    nc = make_nc({ENV_SCORE_THRESHOLD: "0.3"})
+    nc = make_nc({ENV_SCORE_THRESHOLD: "0.3", ENV_IGNORED_ENTITY_TYPES: "URL"})
     assert resolve(nc) == Settings(
-        score_threshold=0.3
+        score_threshold=0.3, ignored_entity_types=frozenset({"URL"})
     )
     assert len(nc.calls) == 1
 
