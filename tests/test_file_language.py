@@ -9,9 +9,12 @@ import anonymizer
 import main
 import pytest
 from nc_py_api import NextcloudException
-from presidio_analyzer import RecognizerResult
+from presidio_analyzer import EntityRecognizer, Pattern, PatternRecognizer, RecognizerResult
 from presidio_anonymizer import AnonymizerEngine
 from spacy.util import is_package
+
+# A pattern of the registry stand-in: it exists, and it matches nothing.
+NEVER_MATCHES = Pattern("none", r"(?!)", 0.5)
 
 GERMAN = "Bitte prüfen Sie den beigefügten Vertrag vor unserem Termin am Montag."
 ENGLISH = "Please review the attached contract before our meeting on Monday."
@@ -43,8 +46,46 @@ def test_german_text_without_the_german_model_has_no_language():
     assert anonymizer.detect_language(GERMAN, ["en"]) is None
 
 
+class CountingNlpEngine:
+    """NlpEngine stand-in: a call of ``process_text`` is a run of that language's model."""
+
+    def __init__(self):
+        self.calls = []
+
+    def process_text(self, text, language):
+        self.calls.append(language)
+        return SimpleNamespace(language=language)
+
+
+class Registry:
+    """RecognizerRegistry stand-in: a pattern recognizer per entity.
+
+    For ``ner_language`` it adds a recognizer that needs a model.
+    """
+
+    def __init__(self, ner_language=None):
+        self.ner_language = ner_language
+
+    def get_recognizers(self, language, entities):
+        recognizers = [
+            PatternRecognizer(supported_entity=entity, supported_language=language, patterns=[NEVER_MATCHES])
+            for entity in entities
+        ]
+        if language == self.ner_language:
+
+            class NerRecognizer(EntityRecognizer):
+                def analyze(self, text, entities, nlp_artifacts=None):
+                    return []
+
+            recognizers.append(NerRecognizer(supported_entities=["PERSON"], supported_language=language, name="Ner"))
+        return recognizers
+
+
 class IdentifierAnalyzer:
-    """AnalyzerEngine stand-in: the entities of the text's language and, when asked, of another."""
+    """AnalyzerEngine stand-in: the entities of the text's language and, when asked, of another.
+
+    Like Presidio, it runs the language's model when a call brings no artifacts.
+    """
 
     supported_languages = ["en", "de"]
     entities = {"en": {"PERSON"}, "de": {"PERSON", "DE_PASSPORT", "DE_SOCIAL_SECURITY"}}
@@ -52,12 +93,16 @@ class IdentifierAnalyzer:
 
     def __init__(self):
         self.calls = []
+        self.nlp_engine = CountingNlpEngine()
+        self.registry = Registry()
 
     def get_supported_entities(self, language=None):
         return sorted(self.entities[language])
 
-    def analyze(self, text, language, entities=None, score_threshold=None):
-        self.calls.append((language, entities, score_threshold))
+    def analyze(self, text, language, entities=None, score_threshold=None, nlp_artifacts=None):
+        if nlp_artifacts is None:
+            nlp_artifacts = self.nlp_engine.process_text(text, language)
+        self.calls.append((language, entities, score_threshold, nlp_artifacts.language))
         return [
             RecognizerResult(kind, text.index(value), text.index(value) + len(value), 1.0)
             for value, kind in self.found.items()
@@ -81,10 +126,12 @@ def test_identifiers_of_another_language_are_redacted_in_a_file(analyzer):
     assert "<DE_PASSPORT>" in redacted
     assert "<DE_SOCIAL_SECURITY>" in redacted
     assert "<PERSON>" in redacted
-    # The other language's pass asks for a minimum score; the text's own language keeps Presidio's default.
+    # The text's language is processed once and its artifacts serve both passes: the other language's model
+    # does not run. That pass asks for a minimum score; the text's own language keeps Presidio's default.
+    assert analyzer.nlp_engine.calls == ["en"]
     assert analyzer.calls == [
-        ("en", None, None),
-        ("de", ["DE_PASSPORT", "DE_SOCIAL_SECURITY"], anonymizer.FOREIGN_MIN_SCORE),
+        ("en", None, None, "en"),
+        ("de", ["DE_PASSPORT", "DE_SOCIAL_SECURITY"], anonymizer.FOREIGN_MIN_SCORE, "en"),
     ]
 
 
@@ -94,7 +141,43 @@ def test_without_the_identifiers_of_other_languages_the_letter_keeps_them(analyz
 
     for identifier in GERMAN_IDENTIFIERS:
         assert identifier in redacted
-    assert analyzer.calls == [("en", None, None)]
+    assert analyzer.calls == [("en", None, None, "en")]
+
+
+def test_a_recognizer_of_the_other_language_that_needs_a_model_gets_its_own(monkeypatch):
+    """A recognizer of the other language that needs a model runs on the model of its own language.
+
+    Patterns read nothing from the model, so they take the artifacts of the text's language.
+    """
+    fake = IdentifierAnalyzer()
+    fake.registry = Registry(ner_language="de")
+    monkeypatch.setattr(anonymizer, "_get_engines", lambda: (fake, AnonymizerEngine()))
+
+    redacted = anonymizer.redact_text(LETTER, language=None, foreign_identifiers=True)
+
+    assert "<DE_PASSPORT>" in redacted
+    assert fake.nlp_engine.calls == ["en", "de"]
+    assert [call[:2] for call in fake.calls] == [("en", None), ("de", ["DE_PASSPORT", "DE_SOCIAL_SECURITY"])]
+    assert [call[3] for call in fake.calls] == ["en", "de"]
+
+
+@pytest.mark.spacy
+@pytest.mark.skipif(
+    not all(is_package(model) for model in anonymizer.LANGUAGE_MODELS.values()),
+    reason="the English and German spaCy models are not installed",
+)
+def test_context_words_of_the_other_language_are_found_in_the_texts_own_language(monkeypatch):
+    """A context word of the other language's recognizer is found in the text's own language.
+
+    A weak pattern passes the minimum only next to such a word: "SSN" in German, "Steuernummer" in English.
+    """
+    monkeypatch.setenv(anonymizer.ENGINE_ENV_VAR, anonymizer.ENGINE_SPACY)
+
+    german = anonymizer.redact_text("Ihre SSN: 536-90-4399", language="de", foreign_identifiers=True)
+    english = anonymizer.redact_text("Steuernummer: 12/345/67890", language="en", foreign_identifiers=True)
+
+    assert "<US_SSN>" in german
+    assert "<DE_TAX_NUMBER>" in english
 
 
 @pytest.mark.parametrize(
@@ -135,7 +218,7 @@ def test_an_identifier_the_text_language_found_keeps_its_type(monkeypatch):
         entities = {"en": {"PERSON", "US_BANK_NUMBER"}, "de": {"PERSON", "DE_TAX_ID"}}
         found = {tax_id: "US_BANK_NUMBER"}
 
-        def analyze(self, text, language, entities=None, score_threshold=None):
+        def analyze(self, text, language, entities=None, score_threshold=None, nlp_artifacts=None):
             kind = "DE_TAX_ID" if language == "de" else "US_BANK_NUMBER"
             return [RecognizerResult(kind, text.index(tax_id), text.index(tax_id) + len(tax_id), 1.0)]
 
@@ -157,7 +240,7 @@ def test_an_identifier_scored_higher_than_what_the_text_language_found_wins(monk
     class GuessingAnalyzer(IdentifierAnalyzer):
         entities = {"en": {"PERSON", "UUID"}, "de": {"PERSON", "DE_PASSPORT"}}
 
-        def analyze(self, text, language, entities=None, score_threshold=None):
+        def analyze(self, text, language, entities=None, score_threshold=None, nlp_artifacts=None):
             if identifier not in text:
                 return []
             kind, score = ("UUID", 0.5) if language == "en" else ("DE_PASSPORT", 1.0)
