@@ -13,8 +13,8 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
 
 ## Features
 
-- **Three TaskProcessing task types.** Other apps and users can call these through the Nextcloud TaskProcessing API,
-  for example from the Assistant:
+- **Three TaskProcessing task types**, each with an optional language (English, the default, or German). Other apps and
+  users can call these through the Nextcloud TaskProcessing API, for example from the Assistant:
   - **Detect sensitive text** (`text_anonymizer:detect_pii`) lists each distinct PII entity found in the input as a
     `TYPE: value` line, in order of first appearance. The output is empty if nothing was found.
   - **Redact sensitive text** (`text_anonymizer:redact_pii`) replaces each PII entity with a placeholder naming its
