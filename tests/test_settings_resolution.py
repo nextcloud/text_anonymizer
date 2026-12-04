@@ -16,9 +16,11 @@ import config
 import main
 from config import (
     ADMIN_CONFIG_KEYS,
+    ENV_ALLOW_PATTERNS,
     ENV_IGNORED_ENTITY_TYPES,
     ENV_SCORE_THRESHOLD,
     Settings,
+    filter_results,
 )
 
 
@@ -64,13 +66,21 @@ def resolve_action(nc):
 
 
 def test_an_invalid_threshold_in_the_environment_keeps_the_other_environment_settings(monkeypatch):
+    """One bad value used to throw out the whole environment layer, here the allow-list next to it."""
     monkeypatch.setenv(ENV_SCORE_THRESHOLD, "0,5")
+    monkeypatch.setenv(ENV_ALLOW_PATTERNS, "Jane Doe")
+    expected = Settings(allow_patterns=("Jane Doe",))
     for resolved in (resolve_task(make_nc()), resolve_action(make_nc())):
         assert resolved.score_threshold is None
+
+    text = "Jane Doe lives at 10 Downing Street."
+    results = [RecognizerResult("PERSON", 0, 8, 0.85), RecognizerResult("LOCATION", 18, 36, 0.85)]
+    assert filter_results(results, text, expected) == [results[1]]
 
 
 def test_a_warning_about_the_environment_is_logged_once_not_on_every_task(monkeypatch, caplog):
     monkeypatch.setenv(ENV_SCORE_THRESHOLD, "0,5")
+    monkeypatch.setenv(ENV_ALLOW_PATTERNS, "Jane Doe")
     calls = []
     real_from_env = Settings.from_env.__func__
 
@@ -91,10 +101,11 @@ def test_a_warning_about_the_environment_is_logged_once_not_on_every_task(monkey
 
 @pytest.mark.parametrize("resolve", [resolve_task, resolve_action], ids=["task", "action"])
 def test_admin_values_are_layered_over_the_environment(resolve, monkeypatch):
+    monkeypatch.setenv(ENV_ALLOW_PATTERNS, "Env Corp")
     monkeypatch.setenv(ENV_SCORE_THRESHOLD, "0.7")
-    nc = make_nc({ENV_SCORE_THRESHOLD: "0.3", ENV_IGNORED_ENTITY_TYPES: "URL"})
+    nc = make_nc({ENV_SCORE_THRESHOLD: "0.3", ENV_ALLOW_PATTERNS: "Admin Corp", ENV_IGNORED_ENTITY_TYPES: "URL"})
     assert resolve(nc) == Settings(
-        score_threshold=0.3, ignored_entity_types=frozenset({"URL"})
+        score_threshold=0.3, ignored_entity_types=frozenset({"URL"}), allow_patterns=("Admin Corp",)
     )
     assert len(nc.calls) == 1
 
