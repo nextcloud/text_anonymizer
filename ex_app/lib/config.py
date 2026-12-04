@@ -9,8 +9,8 @@ declarative form stores by field id, so the form field ids and the appconfig key
 environment variable names (see :data:`ADMIN_CONFIG_KEYS`).
 
 :func:`filter_results` applies a resolved :class:`Settings` to analyzer results, so the
-detection pipeline (anonymizer module), the evaluation harness (evals/) and any task wiring
-share one predicate for the settings.
+detection pipeline (anonymizer module) and any task wiring share one predicate for the
+settings.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from presidio_analyzer import RecognizerResult
+
 
 LOGGER = logging.getLogger("text_anonymizer.config")
 

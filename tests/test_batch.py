@@ -25,6 +25,7 @@ from niquests.exceptions import ChunkedEncodingError
 
 import batch
 import main
+from config import ADMIN_CONFIG_KEYS, Settings
 from test_logging import logging_to
 from batch import (
     DEFAULT_MAX_FILE_BYTES,
@@ -903,7 +904,7 @@ def test_folder_action_redacts_each_file_in_its_language(monkeypatch):
 
     main.redact_files("admin", [action_info(docs, "dir")])
 
-    assert analyses == [{"language": None, "foreign_identifiers": True}]
+    assert analyses == [{"language": None, "foreign_identifiers": True, "settings": Settings()}]
     assert "docs/a (redacted).txt" in nc.files.uploads
 
 
@@ -1603,7 +1604,7 @@ def test_a_run_reads_the_records_of_its_folder_in_one_request_and_a_repeat_downl
     main.redact_file(nc, action_info(node, "file"))
     key = batch.RECORD_KEY_PREFIX + str(node.info.fileid)
     assert nc.appconfig_ex.calls == [
-        ("get_values", list(main.ADMIN_CONFIG_KEYS)),
+        ("get_values", list(ADMIN_CONFIG_KEYS)),
         ("get_values", [key]),
         ("set_value", key),
     ]

@@ -8,7 +8,9 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+from presidio_analyzer import RecognizerResult
 
+import anonymizer
 import main
 from config import (
     ADMIN_CONFIG_KEYS,
@@ -63,8 +65,8 @@ def resolve_action(nc):
 
 def test_an_invalid_threshold_in_the_environment_keeps_the_other_environment_settings(monkeypatch):
     monkeypatch.setenv(ENV_SCORE_THRESHOLD, "0,5")
-    assert resolve_task(make_nc()) is None
-    assert resolve_action(make_nc()) is None
+    for resolved in (resolve_task(make_nc()), resolve_action(make_nc())):
+        assert resolved.score_threshold is None
 
 
 def test_a_warning_about_the_environment_is_logged_once_not_on_every_task(monkeypatch, caplog):
@@ -85,3 +87,42 @@ def test_a_warning_about_the_environment_is_logged_once_not_on_every_task(monkey
     assert len(calls) == 1
     assert caplog.text.count(ENV_SCORE_THRESHOLD) == 1
     assert len(nc.calls) == 6  # the admin values are still read for every task and every file action
+
+
+@pytest.mark.parametrize("resolve", [resolve_task, resolve_action], ids=["task", "action"])
+def test_admin_values_are_layered_over_the_environment(resolve, monkeypatch):
+    monkeypatch.setenv(ENV_SCORE_THRESHOLD, "0.7")
+    nc = make_nc({ENV_SCORE_THRESHOLD: "0.3"})
+    assert resolve(nc) == Settings(
+        score_threshold=0.3
+    )
+    assert len(nc.calls) == 1
+
+
+@pytest.mark.parametrize("resolve", [resolve_task, resolve_action], ids=["task", "action"])
+def test_a_failed_read_keeps_the_environment_values_with_a_warning(resolve, monkeypatch, caplog):
+    monkeypatch.setenv(ENV_SCORE_THRESHOLD, "0.7")
+    nc = make_nc(error=RuntimeError("server unreachable"))
+    with caplog.at_level(logging.WARNING, logger="main"):
+        assert resolve(nc) == Settings(score_threshold=0.7)
+    assert "Admin detection settings could not be read, environment values stay in force: server unreachable" in caplog.text
+
+
+@pytest.mark.parametrize("resolve", [resolve_task, resolve_action], ids=["task", "action"])
+def test_nothing_set_anywhere_resolves_to_the_built_in_defaults_which_filter_nothing(resolve):
+    """The resolvers say what is in force and nothing more: the built-in defaults are what nothing set comes to,
+    and the pipeline alone decides that they leave the detections untouched."""
+    assert resolve(make_nc()) == Settings()
+    text = "Anna Meyer works in Berlin."
+    results = [RecognizerResult("PERSON", 0, 10, 0.85), RecognizerResult("LOCATION", 20, 26, 0.85)]
+    assert anonymizer._apply_settings(results, text, resolve(make_nc())) == results
+
+
+@pytest.mark.parametrize("resolve", [resolve_task, resolve_action], ids=["task", "action"])
+def test_the_task_and_the_file_action_share_one_layering(resolve, monkeypatch):
+    """The two resolvers differ by the await of the read only: the layering is one function."""
+    seen = []
+    layer = main._resolve_settings
+    monkeypatch.setattr(main, "_resolve_settings", lambda records: seen.append([r.value for r in records]) or layer(records))
+    assert resolve(make_nc({ENV_SCORE_THRESHOLD: "0.3"})) == Settings(score_threshold=0.3)
+    assert seen == [["0.3"]]
