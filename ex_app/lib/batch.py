@@ -134,18 +134,11 @@ def redacted_copies_by_original(nodes: Iterable[FsNode]) -> dict[str, list[FsNod
 def redacted_copy_is_fresh(nc: NextcloudApp, node: FsNode) -> bool:
     """Whether ``node`` is already redacted and up to date, so an action on it is a no-op.
 
-    A regular file is fresh when one of its redacted copies is newer than the file itself.
-    A file that is itself a redacted copy is fresh when it is newer than the original it was
-    made from; editing the original makes the copy stale and the next run redacts both again.
+    A redacted copy is never redacted again, whatever its age. A regular file is fresh when one of its
+    redacted copies is newer than the file itself.
     """
     if is_redacted_copy(node.user_path):
-        try:
-            original = nc.files.by_path(_original_path(node.user_path))
-        except NextcloudException as e:
-            if e.status_code == 404:
-                return False
-            raise
-        return node.info.last_modified > original.info.last_modified
+        return True
     copies = redacted_copies_by_original(nc.files.listdir(posixpath.dirname(node.user_path)))
     return any(copy.info.last_modified > node.info.last_modified for copy in copies.get(node.user_path, []))
 
