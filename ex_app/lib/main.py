@@ -34,6 +34,7 @@ from batch import (
 from config import (
     ADMIN_CONFIG_KEYS,
     DEFAULT_SCORE_THRESHOLD,
+    ENV_ALLOW_PATTERNS,
     ENV_IGNORED_ENTITY_TYPES,
     ENV_SCORE_THRESHOLD,
     Settings,
@@ -450,6 +451,18 @@ def admin_settings_form() -> SettingsForm:
                     " example URL,DATE_TIME. Default: none."
                 ),
                 placeholder="URL,DATE_TIME",
+            ),
+            SettingsField(
+                id=ENV_ALLOW_PATTERNS,
+                title="Allow-list patterns",
+                type=SettingsFieldType.TEXT,
+                default="",
+                description=(
+                    "Regular expressions, one per line; a detected entity whose text matches,"
+                    " or that sits inside a match, is kept as-is, for example public company"
+                    " names. Default: none."
+                ),
+                placeholder="Nextcloud GmbH",
             ),
         ],
     )

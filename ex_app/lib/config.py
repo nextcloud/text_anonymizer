@@ -3,15 +3,16 @@
 
 """Detection settings: built-in defaults, environment overrides and admin appconfig overrides.
 
-Values are resolved lowest to highest: built-in default, ``TEXT_ANONYMIZER_*`` environment
-variable, admin value saved through the declarative settings form (``oc_appconfig_ex``). An admin
-value that is empty or holds nothing valid keeps the level below. The
-declarative form stores by field id, so the form field ids and the appconfig keys are the
-environment variable names (see :data:`ADMIN_CONFIG_KEYS`).
+Values are resolved lowest to highest: built-in default (no threshold, nothing ignored,
+nothing allow-listed), ``TEXT_ANONYMIZER_*`` environment variable, admin value saved
+through the declarative settings form (``oc_appconfig_ex``). An admin value that is empty
+or holds nothing valid keeps the level below. The declarative form stores
+by field id, so the form field ids and the appconfig keys are the environment variable
+names (see :data:`ADMIN_CONFIG_KEYS`).
 
 :func:`filter_results` applies a resolved :class:`Settings` to analyzer results, so the
 detection pipeline (anonymizer module) and any task wiring share one predicate for the
-settings.
+three knobs.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
@@ -37,9 +39,10 @@ DEFAULT_SCORE_THRESHOLD = 0.5
 
 ENV_SCORE_THRESHOLD = "TEXT_ANONYMIZER_SCORE_THRESHOLD"
 ENV_IGNORED_ENTITY_TYPES = "TEXT_ANONYMIZER_IGNORED_ENTITY_TYPES"
+ENV_ALLOW_PATTERNS = "TEXT_ANONYMIZER_ALLOW_PATTERNS"
 
 #: The oc_appconfig_ex keys the declarative settings form writes (one per knob).
-ADMIN_CONFIG_KEYS = (ENV_SCORE_THRESHOLD, ENV_IGNORED_ENTITY_TYPES)
+ADMIN_CONFIG_KEYS = (ENV_SCORE_THRESHOLD, ENV_IGNORED_ENTITY_TYPES, ENV_ALLOW_PATTERNS)
 
 
 def _parse_score_threshold(raw: str) -> float | None:
@@ -71,6 +74,24 @@ def parse_ignored_entity_types(raw: str) -> frozenset[str]:
     return frozenset(item.strip().upper() for item in raw.split(",") if item.strip())
 
 
+def parse_allow_patterns(raw: str) -> tuple[tuple[str, re.Pattern[str]], ...]:
+    """Split a newline-separated regular-expression list into ``(source, compiled)`` pairs.
+
+    Patterns are validated here: an invalid pattern is dropped with a warning instead of
+    failing every later analysis, and the remaining patterns stay in force.
+    """
+    patterns = []
+    for line in raw.splitlines():
+        source = line.strip()
+        if not source:
+            continue
+        try:
+            patterns.append((source, re.compile(source)))
+        except re.error as e:
+            LOGGER.warning("Ignoring invalid allow-list pattern %r: %s", source, e)
+    return tuple(patterns)
+
+
 @dataclass(frozen=True)
 class Settings:
     """Resolved detection knobs; see the module docstring for the precedence order.
@@ -82,6 +103,7 @@ class Settings:
 
     score_threshold: float | None = None
     ignored_entity_types: frozenset[str] = frozenset()
+    allow_patterns: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -97,6 +119,7 @@ class Settings:
         return cls(
             score_threshold=_parse_layered_threshold(raw, "environment") if raw else None,
             ignored_entity_types=parse_ignored_entity_types(env.get(ENV_IGNORED_ENTITY_TYPES, "")),
+            allow_patterns=tuple(source for source, _ in parse_allow_patterns(env.get(ENV_ALLOW_PATTERNS, ""))),
         )
 
 
@@ -132,7 +155,7 @@ def _admin_ignored_types(raw: str) -> frozenset[str]:
 
 
 def forget_cached() -> None:
-    """Forget the admin values parsed so far: the next use parses them anew."""
+    """Forget the patterns compiled and the admin values parsed so far: the next use parses them anew."""
     for cached in (_admin_threshold, _admin_ignored_types):
         cached.cache_clear()
 
@@ -153,21 +176,50 @@ def apply_admin_config(base: Settings, values: Mapping[str, str]) -> Settings:
         overrides["score_threshold"] = threshold
     if types := _admin_ignored_types(_admin_value(values, ENV_IGNORED_ENTITY_TYPES)):
         overrides["ignored_entity_types"] = types
+    raw = values.get(ENV_ALLOW_PATTERNS)
+    if raw is not None and raw.strip():
+        overrides["allow_patterns"] = tuple(source for source, _ in parse_allow_patterns(raw))
     return replace(base, **overrides) if overrides else base
 
 
-# pylint: disable=unused-argument
+def _widened_span(text: str, start: int, end: int) -> str:
+    """The span extended to the surrounding word boundaries (apostrophes and hyphens count
+    as word-internal), so a detection cutting a word in half still hits allow-list patterns
+    written for the full word. Spans outside the text are returned unsliced."""
+    if not 0 <= start < end <= len(text):
+        return text[start:end]
+    while start > 0 and (text[start - 1].isalnum() or text[start - 1] in "'-"):
+        start -= 1
+    while end < len(text) and (text[end].isalnum() or text[end] in "'-"):
+        end += 1
+    return text[start:end]
+
+
 def filter_results(results: list[RecognizerResult], text: str, settings: Settings) -> list[RecognizerResult]:
     """Drop results the settings suppress, keeping order.
 
-    A result is dropped when its entity type is ignored; a score threshold drops low-scoring
-    results only when the threshold itself is set (see :class:`Settings`).
+    A result is dropped when its entity type is ignored, or when its matched text is
+    allow-listed (e.g. a public company name that must never be redacted); a score
+    threshold drops low-scoring results only when the threshold itself is set (see
+    :class:`Settings`). An allow-list pattern suppresses a result when it matches the
+    span text, the span text widened to word boundaries, or a region of the analyzed
+    text that contains the span; the last two tolerate recognizer boundary drift around
+    an allow-listed phrase, such as a detector bounding only "Nextcloud" inside
+    "Nextcloud GmbH".
     """
+    allow = parse_allow_patterns("\n".join(settings.allow_patterns))
+    allowed_regions = [match.span() for _, pattern in allow for match in pattern.finditer(text)]
     kept = []
     for result in results:
         if settings.score_threshold is not None and result.score < settings.score_threshold:
             continue
         if result.entity_type in settings.ignored_entity_types:
+            continue
+        span = text[result.start : result.end]
+        widened = _widened_span(text, result.start, result.end)
+        if any(pattern.search(span) is not None or pattern.search(widened) is not None for _, pattern in allow):
+            continue
+        if any(start <= result.start and result.end <= end for start, end in allowed_regions):
             continue
         kept.append(result)
     return kept
