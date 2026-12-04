@@ -2438,6 +2438,24 @@ files = [
 ]
 
 [[package]]
+name = "py3langid"
+version = "0.4.0"
+description = "Fork of the language identification tool langid.py, featuring a modernized codebase and faster execution times."
+optional = false
+python-versions = ">=3.10"
+groups = ["main"]
+files = [
+    {file = "py3langid-0.4.0-py3-none-any.whl", hash = "sha256:c25bd038147951ba3a89efe9ec12cc7d2116cb6f311ff8af84ade398a8bc0616"},
+    {file = "py3langid-0.4.0.tar.gz", hash = "sha256:5924159039b5cc282c2edc10a7ea9363b2099834a0e99ed8d5bea3cc435d7871"},
+]
+
+[package.dependencies]
+numpy = ">=2.0.0"
+
+[package.extras]
+dev = ["pytest", "pytest-cov"]
+
+[[package]]
 name = "pycparser"
 version = "3.12"
 description = "C parser in Python"
@@ -4520,4 +4538,4 @@ test = ["pytest", "pytest-cov"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<3.15"
-content-hash = "4810f2f4d561888d1350c94748ad66f56616921c5ab9910a913c77441682cadc"
+content-hash = "5c3a9c753fc8397f0178034f8d5a83229c99f255f41ed6a1b5742b00a090e61a"

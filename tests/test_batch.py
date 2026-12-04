@@ -38,7 +38,7 @@ from batch import (
 NO_LIMIT = 10**9
 
 
-def fake_redact(text: str) -> str:
+def fake_redact(text: str, **kwargs) -> str:
     return f"<redacted {len(text)} chars>"
 
 
@@ -420,7 +420,7 @@ def test_a_folder_run_goes_on_when_the_connection_fails_while_the_records_are_re
     nc.appconfig_ex.unreadable.add(batch.RECORD_KEY_PREFIX + str(nc.files.nodes["docs/02-copy.txt"].info.fileid))
     nc.appconfig_ex.read_error = error
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
-    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    monkeypatch.setattr(main, "redact_text", fake_redact)
     with caplog.at_level(logging.WARNING, logger="batch"):
         main.redact_folder_action(nc, action_info(docs, "dir"))
     assert nc.notifications.created == [
@@ -449,7 +449,7 @@ def test_the_fallback_counts_the_redacted_copies_as_skipped(monkeypatch):
     )
     nc.appconfig_ex.unreadable.add(batch.RECORD_KEY_PREFIX + str(nc.files.nodes["docs/02-copy.txt"].info.fileid))
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
-    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    monkeypatch.setattr(main, "redact_text", fake_redact)
     main.redact_folder_action(nc, action_info(docs, "dir"))
     assert nc.notifications.created == [
         ("Redacted text files in docs", "2 files processed, 1 redacted, 1 failed, 2 skipped.")
@@ -546,7 +546,7 @@ def test_a_file_that_grew_past_the_limit_since_the_listing_is_skipped_when_it_is
     nc, docs = build_folder_tree([("docs/grows.txt", b"five!", "text/plain")])
     monkeypatch.setenv(MAX_FILE_BYTES_ENV, "10")
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
-    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    monkeypatch.setattr(main, "redact_text", fake_redact)
     listing = nc.files.listdir
 
     def listdir_then_the_file_grows(path):
@@ -731,7 +731,7 @@ def test_folder_action_reports_a_folder_that_left_out_a_subfolder(monkeypatch):
     nc = FakeNc()
     docs, _broken, _fine = unreadable_tree(nc)
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
-    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    monkeypatch.setattr(main, "redact_text", fake_redact)
     main.redact_files("admin", [action_info(docs, "dir")])
     assert sorted(nc.files.uploads) == ["docs/a (redacted).txt", "docs/fine/b (redacted).txt"]
     assert nc.notifications.created == [
@@ -745,7 +745,7 @@ def test_folder_action_with_only_an_unreadable_subfolder_does_not_say_no_text_fi
     nc.files.add_dir("docs/broken")
     nc.files.unlistable.add("docs/broken")
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
-    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    monkeypatch.setattr(main, "redact_text", fake_redact)
     main.redact_files("admin", [action_info(docs, "dir")])
     assert nc.notifications.created == [
         ("Redacted text files in docs", "0 files processed, 0 redacted, 0 failed, 0 skipped. 1 folder could not be read.")
@@ -885,11 +885,26 @@ def test_folder_action_dispatches_directories_to_batch(monkeypatch):
     docs = nc.files.add_dir("docs")
     nc.files.add_file("docs/a.txt", b"hi", "text/plain")
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
-    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    monkeypatch.setattr(main, "redact_text", fake_redact)
     main.redact_files("admin", [action_info(docs, "dir")])
     assert "docs/a (redacted).txt" in nc.files.uploads
     # Only the single summary notification is sent for a folder.
     assert [subject for subject, _ in nc.notifications.created] == ["Redacted text files in docs"]
+
+
+def test_folder_action_redacts_each_file_in_its_language(monkeypatch):
+    """The folder action analyzes a file as the file action does: no language is given, so the text decides."""
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs")
+    nc.files.add_file("docs/a.txt", b"one", "text/plain")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    analyses = []
+    monkeypatch.setattr(main, "redact_text", lambda text, **kwargs: analyses.append(kwargs) or fake_redact(text))
+
+    main.redact_files("admin", [action_info(docs, "dir")])
+
+    assert analyses == [{"language": None, "foreign_identifiers": True}]
+    assert "docs/a (redacted).txt" in nc.files.uploads
 
 
 def test_folder_action_reports_folder_without_text_files(monkeypatch):
@@ -975,7 +990,7 @@ def test_folder_action_does_not_start_where_no_copy_can_be_written(monkeypatch, 
     nc.files.add_file("docs/a.txt", b"one", "text/plain")
     nc.files.add_file("docs/b.txt", b"two", "text/plain")
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
-    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    monkeypatch.setattr(main, "redact_text", fake_redact)
     with caplog.at_level(logging.WARNING, logger="main"):
         main.redact_files("admin", [action_info(docs, "folder")])
     assert nc.files.downloads == []
@@ -991,7 +1006,7 @@ def test_folder_action_runs_where_a_copy_can_be_written(monkeypatch):
     docs = nc.files.add_dir("docs", permissions="RGDNVCK")
     nc.files.add_file("docs/a.txt", b"one", "text/plain")
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
-    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    monkeypatch.setattr(main, "redact_text", fake_redact)
     main.redact_files("admin", [action_info(docs, "folder")])
     assert list(nc.files.uploads) == ["docs/a (redacted).txt"]
     assert [subject for subject, _message in nc.notifications.created] == ["Redacted text files in docs"]
@@ -1003,7 +1018,7 @@ def test_files_action_accepts_the_folder_file_type(monkeypatch):
     docs = nc.files.add_dir("docs")
     nc.files.add_file("docs/a.txt", b"hi", "text/plain")
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
-    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    monkeypatch.setattr(main, "redact_text", fake_redact)
     main.redact_files("admin", [action_info(docs, "folder")])
     assert "docs/a (redacted).txt" in nc.files.uploads
 
@@ -1034,7 +1049,7 @@ def slow_until(started: threading.Event, release: threading.Event):
     """A redaction that blocks the first call until ``release`` is set, after ``started`` was set."""
     calls = []
 
-    def redact(text):
+    def redact(text, **kwargs):
         if not calls:
             calls.append(text)
             started.set()
@@ -1053,7 +1068,7 @@ def test_double_dispatch_redacts_each_file_once_and_tells_about_the_dropped_clic
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
     started = threading.Event()
     release = threading.Event()
-    monkeypatch.setattr(batch, "redact_text", slow_until(started, release))
+    monkeypatch.setattr(main, "redact_text", slow_until(started, release))
     first = threading.Thread(target=main.redact_files, args=("admin", [action_info(docs, "dir")]), name="first")
     first.start()
     assert started.wait(timeout=10)
@@ -1143,7 +1158,7 @@ def test_a_request_gives_back_only_the_claims_it_still_holds(monkeypatch):
     entered = {"first": threading.Event(), "second": threading.Event()}
     release = {"first": threading.Event(), "second": threading.Event()}
 
-    def redact(text):
+    def redact(text, **kwargs):
         thread = threading.current_thread().name
         if (thread, text) in (("first", "two"), ("second", "one changed")):
             entered[thread].set()
@@ -1251,11 +1266,10 @@ def test_folder_run_and_file_action_on_one_file_write_one_copy(monkeypatch):
     node = nc.files.add_file("docs/a.txt", b"one", "text/plain")
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
 
-    def slow_redact(text):
+    def slow_redact(text, **kwargs):
         time.sleep(0.3)
         return fake_redact(text)
 
-    monkeypatch.setattr(batch, "redact_text", slow_redact)
     monkeypatch.setattr(main, "redact_text", slow_redact)
     run_in_threads(
         lambda: main.redact_files("admin", [action_info(docs, "dir")]),
@@ -1291,13 +1305,12 @@ def test_folder_run_sees_the_copy_a_file_action_wrote_meanwhile(monkeypatch):
     blocked = threading.Event()
     release = threading.Event()
 
-    def redact(text):
+    def redact(text, **kwargs):
         if text == "one":
             blocked.set()
             assert release.wait(timeout=10)
         return fake_redact(text)
 
-    monkeypatch.setattr(batch, "redact_text", redact)
     monkeypatch.setattr(main, "redact_text", redact)
     folder_run = threading.Thread(target=main.redact_files, args=("admin", [action_info(docs, "dir")]))
     folder_run.start()
@@ -1373,7 +1386,7 @@ def test_edited_original_gets_a_new_copy_and_the_old_one_stays(monkeypatch):
     docs = nc.files.add_dir("docs")
     nc.files.add_file("docs/a.txt", b"one", "text/plain")
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
-    monkeypatch.setattr(batch, "redact_text", fake_redact)
+    monkeypatch.setattr(main, "redact_text", fake_redact)
     main.redact_files("admin", [action_info(docs, "dir")])
     edited_at = FakeFiles.UPLOADED_AT + datetime.timedelta(minutes=1)
     nc.files.add_file("docs/a.txt", b"one edited", "text/plain", last_modified=edited_at)
