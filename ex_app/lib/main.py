@@ -23,8 +23,8 @@ from anonymizer import contains_pii, detect_pii, pseudonymize_text, redact_text
 from batch import LOGGER as BATCH_LOGGER
 from batch import (
     NotUtf8Error,
+    OversizeFileError,
     download_text,
-    oversize_detail,
     path_exists,
     redact_file_copy,
 )
@@ -415,16 +415,15 @@ def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
         if node is None or node.is_dir:
             notify(nc, failure, "The file could not be found.")
             return
-        reason = oversize_detail(node.info.size)
-        if reason is not None:
-            notify(nc, f"Could not redact {node.name}", f"The file is {reason} and was skipped.")
-            return
         if batch.is_redacted_copy(node.user_path):
             nc.notifications.create(f"{node.name} is already a redacted copy")
             return
         # The Files action has no language input surface; English is redact_text's default.
         try:
             copy_path = redact_file_copy(nc, node, redact_text)
+        except OversizeFileError as e:
+            notify(nc, f"Could not redact {node.name}", f"The file is {e.reason} and was skipped.")
+            return
         except NotUtf8Error:
             notify(nc, failure, "The file is not a UTF-8 encoded text file.")
             return
