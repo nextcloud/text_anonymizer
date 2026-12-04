@@ -105,8 +105,11 @@ GERMAN_RECOGNIZERS = (
     DeTaxNumberRecognizer,
     DeVatIdRecognizer,
 )
-# The types the spaCy NER keeps delivering next to the GLiNER model.
+# The types the spaCy NER keeps delivering next to the GLiNER model, and the languages whose model has the
+# labels behind them: en_core_web_lg emits NORP, DATE and TIME. de_core_news_lg emits PER, LOC, ORG and MISC
+# only, so German gets both types from the GLiNER model alone.
 GLINER_SPACY_ENTITIES = ("NRP", "DATE_TIME")
+GLINER_SPACY_LANGUAGES = ("en",)
 # Presidio's default configuration registers the credit card recognizer for en, es, it and pl.
 GERMAN_CARD_CONTEXT = [
     "kreditkarte",
@@ -279,14 +282,14 @@ def _build_gliner_recognizers(languages: list[str]) -> list[GLiNERRecognizer]:
 
 
 def _use_gliner(analyzer: AnalyzerEngine, recognizers: list[GLiNERRecognizer]) -> None:
-    """Register the GLiNER recognizers and reduce the spaCy NER recognizers to NRP and DATE_TIME.
+    """Register the GLiNER recognizers and reduce the spaCy NER of English to NRP and DATE_TIME.
 
     The spaCy pipeline runs for every engine, so its spans of these two types come at no cost as a
     second source next to the labels of the model.
     """
     registry = analyzer.registry
     registry.remove_recognizer("SpacyRecognizer")
-    for language in analyzer.supported_languages:
+    for language in GLINER_SPACY_LANGUAGES:
         registry.add_recognizer(SpacyRecognizer(supported_language=language, supported_entities=list(GLINER_SPACY_ENTITIES)))
     for recognizer in recognizers:
         registry.add_recognizer(recognizer)

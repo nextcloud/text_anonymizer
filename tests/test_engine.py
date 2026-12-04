@@ -624,12 +624,16 @@ def test_an_iban_has_the_label_presidio_gives_it(monkeypatch):
 
 
 def test_gliner_engine_keeps_spacy_ner_for_nrp_and_date_time_only(monkeypatch):
-    """Next to the model, the spaCy NER delivers only the two types of the labels, for every language."""
+    """Next to the model, the spaCy NER of English delivers only the two types of its labels.
+
+    de_core_news_lg emits PER, LOC, ORG and MISC only, so German gets no reduced recognizer: it would never
+    return anything.
+    """
     fake_gliner = make_fake_gliner({"en": [], "de": []})
     analyzer, _ = build_engines(monkeypatch, german_model=True, gliner=fake_gliner)
 
     assert spacy_entities(analyzer, "en") == {"NRP", "DATE_TIME"}
-    assert spacy_entities(analyzer, "de") == {"NRP", "DATE_TIME"}
+    assert spacy_entities(analyzer, "de") == set()
 
 
 @pytest.mark.spacy
@@ -822,6 +826,7 @@ def test_spacy_engine_detects_english_pii(monkeypatch):
     not (ENGLISH_MODEL_INSTALLED and GERMAN_MODEL_INSTALLED),
     reason="the English and German spaCy models are not installed",
 )
+@pytest.mark.spacy
 def test_spacy_engine_detects_german_pii(monkeypatch):
     """The spaCy fallback engine detects German PII end to end when German is requested."""
     monkeypatch.setenv(anonymizer.ENGINE_ENV_VAR, anonymizer.ENGINE_SPACY)
