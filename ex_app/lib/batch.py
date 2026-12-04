@@ -17,8 +17,14 @@ from dataclasses import dataclass, field
 from anonymizer import redact_text
 from nc_py_api import NextcloudApp, NextcloudException
 from nc_py_api.files import FsNode
+from niquests import RequestException
 
 LOGGER = logging.getLogger(__name__)
+
+# What a request to Nextcloud raises when it fails. nc_py_api raises a NextcloudException for an error status and
+# for the read timeout of an OCS request; every other failure comes from its HTTP client as it is, such as a
+# refused or broken connection, a protocol error or the timeout of a WebDAV request.
+REQUEST_ERRORS = (NextcloudException, RequestException)
 
 # Redacting a file of this size takes minutes and would monopolize the worker, so larger files are skipped.
 DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MiB
@@ -292,7 +298,7 @@ def collect_text_files(
         current = folders.pop()
         try:
             nodes = nc.files.listdir(current)
-        except NextcloudException as e:
+        except REQUEST_ERRORS as e:
             if current is folder:
                 raise
             LOGGER.warning("Skipped %s: the folder could not be listed (%s)", current.user_path, e)
@@ -430,11 +436,18 @@ def redact_folder(
     # Every original needs its record, also one with no copy in this folder: another user may hold a current copy.
     try:
         records = copy_records(nc, [node for node in files if not is_redacted_copy(node.user_path)])
-    except NextcloudException as e:
+    except REQUEST_ERRORS as e:
         # Without the records a file with a copy can be neither redacted again nor taken for done.
+        LOGGER.warning(
+            "Could not read what is remembered about the files of %s (%s)",
+            folder.user_path,
+            e,
+            exc_info=not isinstance(e, NextcloudException),
+        )
         records = {}
         for node in files:
             if node.user_path in copies and not is_redacted_copy(node.user_path):
+                LOGGER.warning("Failed to redact %s: %s", node.user_path, e)
                 report.results.append(FileResult(node, STATUS_FAILED, str(e) or e.__class__.__name__))
         files = [node for node in files if node.user_path not in copies]
     for index, node in enumerate(files, 1):
