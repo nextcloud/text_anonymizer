@@ -212,6 +212,38 @@ def test_setting_description_names_the_default_of_the_code():
     assert f"Default: {DEFAULT_MAX_FILE_BYTES} ({DEFAULT_MAX_FILE_BYTES // (1024 * 1024)} MiB)" in description.group(1)
 
 
+@pytest.mark.parametrize(
+    ("user_path", "expected"),
+    [
+        ("docs/notes.txt", "docs/notes (redacted).txt"),
+        ("docs/notes", "docs/notes (redacted)"),
+        ("docs/archive.tar.gz", "docs/archive.tar (redacted).gz"),
+        ("docs/notes (redacted).txt", "docs/notes (redacted).txt"),
+        ("docs/notes (redacted 2).txt", "docs/notes (redacted).txt"),
+    ],
+)
+def test_canonical_redacted_copy_path_names_the_first_candidate(user_path, expected):
+    assert batch.canonical_redacted_copy_path(user_path) == expected
+
+
+@pytest.mark.parametrize(
+    ("existing", "expected"),
+    [
+        ([], "docs/notes (redacted).txt"),
+        (["docs/notes (redacted).txt"], "docs/notes (redacted 2).txt"),
+        (["docs/notes (redacted).txt", "docs/notes (redacted 2).txt"], "docs/notes (redacted 3).txt"),
+        (["docs/notes (redacted 2).txt"], "docs/notes (redacted).txt"),
+        (["docs/notes (redacted).txt", "docs/notes (redacted 3).txt"], "docs/notes (redacted 2).txt"),
+    ],
+)
+def test_redacted_copy_path_takes_the_first_free_number(existing, expected):
+    """The copies of an original that was redacted again are numbered from the first free candidate."""
+    nc = FakeNc()
+    for path in existing:
+        nc.files.add_file(path, b"copy", "text/plain")
+    assert batch.redacted_copy_path(nc, "docs/notes.txt") == expected
+
+
 def test_path_exists():
     nc = FakeNc()
     nc.files.add_file("/a.txt", b"a", "text/plain")
