@@ -291,10 +291,59 @@ def test_failing_retry_backs_off_and_keeps_the_first_error(monkeypatch):
     assert anonymizer.engine_state() == (anonymizer.ENGINE_SPACY, "OSError: first failure")
 
     anonymizer._retry_gliner(anonymizer._ENGINES)
-    assert anonymizer._NEXT_GLINER_ATTEMPT == (1300.0, 1)
+    assert anonymizer._NEXT_GLINER_ATTEMPT == (1300.0, 2)
     anonymizer._retry_gliner(anonymizer._ENGINES)
-    assert anonymizer._NEXT_GLINER_ATTEMPT == (2800.0, 2)
+    assert anonymizer._NEXT_GLINER_ATTEMPT == (2800.0, 3)
     assert anonymizer.engine_state() == (anonymizer.ENGINE_SPACY, "OSError: first failure")
+
+
+def test_a_failed_download_backs_off_and_no_request_restarts_it(monkeypatch):
+    """A download that fails waits longer each time, and a request during the wait starts no new one.
+
+    huggingface_hub raises LocalEntryNotFoundError, a FileNotFoundError, both when the model is not in the
+    storage and when the Hub cannot be reached. Only the first case is due at once; a failed attempt backs
+    off like any other, from the first delay on.
+    """
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    from presidio_analyzer.predefined_recognizers.ner import gliner_recognizer
+
+    fake_models(monkeypatch)
+    monkeypatch.setattr(anonymizer, "GLINER_RETRY_DELAYS", (60, 300, 1800))
+    clock = [1000.0]
+    monkeypatch.setattr(anonymizer.time, "monotonic", lambda: clock[0])
+    downloads = []
+    monkeypatch.setattr(anonymizer, "download_model", downloads.append)
+
+    class StorageThenHub:
+        @staticmethod
+        def from_pretrained(model_name, **kwargs):
+            if not downloads:
+                raise FileNotFoundError("Cannot find the requested files in the disk cache")
+            raise LocalEntryNotFoundError("An error happened while trying to locate the file on the Hub")
+
+    monkeypatch.setattr(gliner_recognizer, "GLiNER", StorageThenHub)
+    start_retry = anonymizer._start_gliner_retry
+    monkeypatch.setattr(anonymizer, "_start_gliner_retry", lambda: None)
+
+    anonymizer._get_engines()
+    # The model is not in the storage: fetching it is the first attempt, due at once.
+    assert anonymizer._NEXT_GLINER_ATTEMPT == (1000.0, 0)
+    anonymizer._retry_gliner(anonymizer._ENGINES)
+    # The download failed: the next attempt waits the first delay.
+    assert len(downloads) == 1
+    assert anonymizer._NEXT_GLINER_ATTEMPT == (1060.0, 1)
+    assert anonymizer.engine_state()[0] == anonymizer.ENGINE_SPACY
+
+    monkeypatch.setattr(anonymizer, "_start_gliner_retry", start_retry)
+    anonymizer._get_engines()
+    anonymizer._get_engines()
+    assert len(downloads) == 1
+
+    # Every failed attempt waits longer, the last delay repeats.
+    for now, attempt in ((1100.0, (1400.0, 2)), (1400.0, (3200.0, 3)), (3200.0, (5000.0, 4)), (5000.0, (6800.0, 5))):
+        clock[0] = now
+        anonymizer._retry_gliner(anonymizer._ENGINES)
+        assert attempt == anonymizer._NEXT_GLINER_ATTEMPT
 
 
 class HubDownloads:

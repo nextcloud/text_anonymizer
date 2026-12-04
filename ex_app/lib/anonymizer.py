@@ -81,6 +81,7 @@ _DOWNLOAD_LOCK = threading.Lock()
 _ENGINES: tuple[AnalyzerEngine, AnonymizerEngine] | None = None
 # The engine in use and, while GLiNER is the requested engine but could not be loaded, the error.
 _ENGINE_STATE: tuple[str, str | None] = (ENGINE_SPACY, None)
+# When the GLiNER model is loaded again, and how many attempts have failed so far.
 _NEXT_GLINER_ATTEMPT: tuple[float, int] | None = None
 _GLINER_RETRY_RUNNING = False
 _KEEP_OPERATORS = {"DEFAULT": OperatorConfig("keep")}
@@ -231,7 +232,8 @@ def _enable_gliner(analyzer: AnalyzerEngine) -> bool:
             GLINER_MODEL,
             exc_info=True,
         )
-        _schedule_gliner_retry(error)
+        # This load read the storage only: a model that is not there is fetched at once.
+        _schedule_gliner_retry(error, immediate=isinstance(error, FileNotFoundError))
         return False
 
     _use_gliner(analyzer, recognizer)
@@ -251,8 +253,14 @@ def _build_engines() -> tuple[AnalyzerEngine, AnonymizerEngine]:
     return analyzer, AnonymizerEngine()
 
 
-def _schedule_gliner_retry(error: Exception) -> None:
-    """Remember a failed GLiNER load and when to try again. Called with ``_LOCK`` held."""
+def _schedule_gliner_retry(error: Exception, immediate: bool = False) -> None:
+    """Remember a failed GLiNER load and when to try again. Called with ``_LOCK`` held.
+
+    With ``immediate``, the load that failed read the storage only and found no model: fetching it is the
+    first attempt, which is due at once. Every failed attempt then waits longer, whatever its error. The
+    class tells the two apart only on the storage-only load: huggingface_hub raises a FileNotFoundError
+    for a model that is not in the storage and for a Hub that cannot be reached alike.
+    """
     global _NEXT_GLINER_ATTEMPT, _ENGINE_STATE
     error_class = type(error).__name__
     recorded = _ENGINE_STATE[1]
@@ -262,12 +270,13 @@ def _schedule_gliner_retry(error: Exception) -> None:
         # Without the gliner package no attempt can succeed.
         _NEXT_GLINER_ATTEMPT = None
         return
-    if isinstance(error, FileNotFoundError):
-        # The model is not in the storage. Fetching it is the first attempt, which is due at once.
+    if immediate:
         _NEXT_GLINER_ATTEMPT = (time.monotonic(), 0)
         return
-    index = 0 if _NEXT_GLINER_ATTEMPT is None else min(_NEXT_GLINER_ATTEMPT[1] + 1, len(GLINER_RETRY_DELAYS) - 1)
-    _NEXT_GLINER_ATTEMPT = (time.monotonic() + GLINER_RETRY_DELAYS[index], index)
+    failures = 0 if _NEXT_GLINER_ATTEMPT is None else _NEXT_GLINER_ATTEMPT[1]
+    delay = GLINER_RETRY_DELAYS[min(failures, len(GLINER_RETRY_DELAYS) - 1)]
+    _NEXT_GLINER_ATTEMPT = (time.monotonic() + delay, failures + 1)
+    LOGGER.warning("The GLiNER model will be loaded again in %d s", delay)
 
 
 def _get_engines() -> tuple[AnalyzerEngine, AnonymizerEngine]:
