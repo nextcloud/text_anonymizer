@@ -181,13 +181,23 @@ def _reads_wider(source: str) -> str | None:
     return None
 
 
+#: Strings of ordinary words and numbers that an allow-list pattern is tried on. One that matches any of
+#: them stands for any text, as .+ or \w+ does, and keeps every detection, or nearly.
+_ALLOW_PATTERN_SAMPLES = ("abc", "XYZ", "123", "Abc", "Abc Xyz")
+
+
+@functools.lru_cache(maxsize=256)
 def _compile_allow_pattern(source: str) -> regex.Pattern | None:
     """``source`` compiled for the engine that bounds the match time, or None when it is ignored.
 
-    Python's ``re`` decides what is a valid pattern and what it means, so the syntax is the
-    documented one and the engine's own extensions cannot give a pattern another meaning: a brace
-    that ``re`` reads as a literal reaches the engine escaped, and what cannot be rewritten is
-    refused.
+    Compiled and tried once per pattern text and process, and remembered: a refused pattern is
+    warned about once then. Python's ``re`` decides what is a valid pattern and what it means, so
+    the syntax is the documented one and the engine's own extensions cannot give a pattern another
+    meaning: a brace that ``re`` reads as a literal reaches the engine escaped, and what cannot be
+    rewritten is refused. A pattern that stands for any text is refused too: one that can match
+    nothing, one that matches a string of :data:`_ALLOW_PATTERN_SAMPLES`, or one that would keep a
+    value planted in :data:`_ALLOW_PATTERN_PROBE` (see :func:`_keeps_planted`), which stands for a
+    whole kind of personal data.
     """
     try:
         with warnings.catch_warnings():
@@ -198,7 +208,32 @@ def _compile_allow_pattern(source: str) -> regex.Pattern | None:
             return None
         compiled = regex.compile(_braces_escaped(source))
         if compiled.fullmatch("") is not None:
-            LOGGER.warning("Ignoring allow-list pattern %r: it can match nothing, so it would stand for any text", source)
+            LOGGER.warning(
+                "Ignoring allow-list pattern %r: it can match nothing, so it would stand for any text", source
+            )
+            return None
+        try:
+            sample = _sample_matched(compiled)
+        except TimeoutError:
+            LOGGER.warning("Ignoring allow-list pattern %r: it takes too long on a string of a few characters", source)
+            return None
+        if sample is not None:
+            LOGGER.warning(
+                "Ignoring allow-list pattern %r: it matches %r, so it would stand for any text", source, sample
+            )
+            return None
+        try:
+            planted = _keeps_planted(compiled)
+        except TimeoutError:
+            LOGGER.warning("Ignoring allow-list pattern %r: it takes too long on the sample text", source)
+            return None
+        if planted is not None:
+            LOGGER.warning(
+                "Ignoring allow-list pattern %r: it would keep %r of the sample text, so it would keep a whole kind of"
+                " personal data",
+                source,
+                planted,
+            )
             return None
         return compiled
     except (re.error, regex.error) as e:
@@ -206,13 +241,137 @@ def _compile_allow_pattern(source: str) -> regex.Pattern | None:
         return None
 
 
+def _sample_matched(compiled: regex.Pattern) -> str | None:
+    """The string of :data:`_ALLOW_PATTERN_SAMPLES` that ``compiled`` matches the whole of, or None.
+
+    Raises ``TimeoutError`` once a sample takes more than :data:`ALLOW_PATTERN_CALL_TIME_CAP`.
+    """
+    for sample in _ALLOW_PATTERN_SAMPLES:
+        if compiled.fullmatch(sample, timeout=ALLOW_PATTERN_CALL_TIME_CAP, concurrent=False) is not None:
+            return sample
+    return None
+
+
+def _digit_run(length: int) -> str:
+    """A run of ``length`` digits, fixed for the length."""
+    return "".join(str((length * 7919 + position * 104729) % 10) for position in range(length))
+
+
+#: What the sample texts of :data:`_ALLOW_PATTERN_PROBE` plant, all made up: names in a Latin, an accented, a Cyrillic
+#: and a Chinese script, in lower case, in capitals and in mixed case; card numbers as Presidio finds them, apart, with
+#: spaces and with hyphens; IBANs; phone numbers with a country code and without; an IP address; and a run of digits of
+#: every length from six to thirty-two, the longest that a card number or an IBAN has. A pattern that keeps one of them
+#: would keep every one of its kind. There is no e-mail address and no URL: a pattern for those is left to the
+#: administrator.
+_PROBE_CANARIES: tuple[tuple[str, str], ...] = (
+    ("PERSON", "Zorvek Plimstad"),
+    ("PERSON", "Plimstad"),
+    ("PERSON", "plimstad"),
+    ("PERSON", "PLIMSTAD"),
+    ("PERSON", "Nastrom"),
+    ("PERSON", "Velquist"),
+    ("PERSON", "Jürgen Ölbrecht"),
+    ("PERSON", "Zorvek Ostergardsvik"),
+    ("PERSON", "Ostergardsvik"),
+    ("PERSON", "Ostergardvik"),
+    ("PERSON", "Osterlingsborg"),
+    ("PERSON", "zorvekflandsmark"),
+    ("PERSON", "OSTERLINGSBORG"),
+    ("PERSON", "Зоряна Пликова"),
+    ("PERSON", "Пликова"),
+    ("PERSON", "郑晓明"),
+    ("CREDIT_CARD", "4111111111111111"),
+    ("CREDIT_CARD", "4111 1111 1111 1111"),
+    ("CREDIT_CARD", "4111-1111-1111-1111"),
+    ("CREDIT_CARD", "378282246310005"),
+    ("CREDIT_CARD", "6011111111111117"),
+    ("CREDIT_CARD", "6011 1111 1111 1117"),
+    ("IBAN_CODE", "DE89370400440532013000"),
+    ("IBAN_CODE", "DE89 3704 0044 0532 0130 00"),
+    ("IBAN_CODE", "GB82WEST12345698765432"),
+    ("PHONE_NUMBER", "+49 30 9182736"),
+    ("PHONE_NUMBER", "030 918273 46"),
+    ("IP_ADDRESS", "172.16.254.1"),
+    *(("ID", _digit_run(length)) for length in range(6, 33)),
+)
+
+#: The surroundings of ordinary text that every planted value is put in: alone, in a salutation, at the end of a
+#: sentence, in parentheses, in quotation marks, after a title, at the end of a line, and as a labelled value.
+_PROBE_CONTEXTS = ("{}", "Dear {},", "We met {}.", "({})", '"{}"', "Mr {} wrote:", "\t{}\r\n", "name: {}; ok")
+
+#: The characters of the one line of the second sample text: the chunk size of ``anonymizer.py``, the longest line a
+#: chunk of an analysis holds. A pattern that needs more characters than a chunk can never match inside one.
+_PROBE_LINE_LENGTH = 10_000
+
+_PROBE_FILLER = "The weekly report was sent on time and nobody raised any question about it"
+
+
+@dataclass(frozen=True)
+class _Planted:
+    """A detection planted in a sample text: what :func:`_allow_listed` reads of a detection."""
+
+    entity_type: str
+    start: int
+    end: int
+
+
+def _prose(words: list[str], count: int) -> str:
+    """The first ``count`` of the ``words`` of the filler sentence, with a space after."""
+    return " ".join(words[:count]) + " "
+
+
+def _probe_texts() -> tuple[tuple[str, tuple[_Planted, ...]], ...]:
+    """Two sample texts with every value of :data:`_PROBE_CANARIES` planted in them as a detection.
+
+    In the first, a line per detection, each value in one of the :data:`_PROBE_CONTEXTS` after a line of prose of a
+    varying length. The second is one line of :data:`_PROBE_LINE_LENGTH` characters with the values spread over it; a
+    value cut by the end of the line is left in the text and is no detection.
+    """
+    words = _PROBE_FILLER.split()
+
+    def lines():
+        for index, (kind, value) in enumerate(_PROBE_CANARIES):
+            for context_index, context in enumerate(_PROBE_CONTEXTS):
+                before, after = context.split("{}")
+                yield f"{_prose(words, (index * 7 + context_index * 13) % 6)}\n{before}", kind, value, after + " "
+
+    def one_line():
+        unit = 0
+        length = 0
+        while length < _PROBE_LINE_LENGTH:
+            before = _prose(words, unit % 12 + 1)
+            kind, value = _PROBE_CANARIES[unit % len(_PROBE_CANARIES)]
+            yield before, kind, value, " "
+            length += len(before) + len(value) + 1
+            unit += 1
+
+    texts = []
+    for units, limit in ((lines(), None), (one_line(), _PROBE_LINE_LENGTH)):
+        parts, planted, position = [], [], 0
+        for before, kind, value, after in units:
+            parts.append(before)
+            position += len(before)
+            planted.append(_Planted(kind, position, position + len(value)))
+            parts += [value, after]
+            position += len(value) + len(after)
+        text = "".join(parts)[:limit]
+        planted = [one for one in planted if one.end <= len(text)]
+        texts.append((text, tuple(planted)))
+    return tuple(texts)
+
+
+#: The sample texts an allow-list pattern is tried on as an analysis tries it (see :func:`_keeps_planted`), each with
+#: the detections planted in it.
+_ALLOW_PATTERN_PROBE = _probe_texts()
+
+
 def parse_allow_patterns(raw: str) -> tuple[tuple[str, regex.Pattern], ...]:
     """Split a newline-separated regular-expression list into ``(source, compiled)`` pairs.
 
     Patterns are validated here and dropped with a warning instead of failing every
-    later analysis: an invalid one, and one that can match nothing, since it would then
-    stand for any text; the remaining patterns stay in force. The patterns are compiled
-    for the ``regex`` engine because it bounds the time of a match (see
+    later analysis: an invalid one, and one that stands for any text (see
+    :func:`_compile_allow_pattern`); the remaining patterns stay in force. The patterns are
+    compiled for the ``regex`` engine because it bounds the time of a match (see
     :data:`ALLOW_PATTERN_TIME_BUDGET`).
     """
     patterns = []
@@ -285,9 +444,22 @@ def _admin_ignored_types(raw: str) -> frozenset[str]:
     return types
 
 
+@functools.lru_cache(maxsize=256)
+def _admin_allow_patterns(raw: str) -> tuple[str, ...]:
+    """The valid pattern sources in the admin value ``raw``, parsed once per value and process.
+
+    An empty tuple when the value holds none: the warning is logged once per value then, as is that of every
+    refused pattern (see :func:`_compile_allow_pattern`).
+    """
+    sources = tuple(source for source, _ in parse_allow_patterns(raw))
+    if not sources and raw:
+        _warn_yields_nothing(ENV_ALLOW_PATTERNS, raw)
+    return sources
+
+
 def forget_cached() -> None:
     """Forget the patterns compiled and the admin values parsed so far: the next use parses them anew."""
-    for cached in (_admin_threshold, _admin_ignored_types):
+    for cached in (_compile_allow_pattern, _admin_threshold, _admin_ignored_types, _admin_allow_patterns):
         cached.cache_clear()
 
 
@@ -296,10 +468,10 @@ def apply_admin_config(base: Settings, values: Mapping[str, str]) -> Settings:
 
     A value set on the server replaces the lower level as a whole: a list with some valid entries
     replaces the lower list with those entries alone. An unset, empty or blank key keeps the lower
-    level, and so does a value that holds nothing valid, such as only commas: a warning names the
-    key then, once per value, so an admin typo can never break task processing or drop the settings
-    of the environment. Each value is parsed once per value and process, so that no task repeats the
-    work or the warnings of the one before.
+    level, and so does a value that holds nothing valid, such as only commas or only refused
+    patterns: a warning names the key then, once per value, so an admin typo can never break task
+    processing or drop the settings of the environment. Each value is parsed once per value and
+    process, so that no task repeats the work or the warnings of the one before.
     """
     overrides: dict[str, object] = {}
     raw = _admin_value(values, ENV_SCORE_THRESHOLD)
@@ -307,9 +479,8 @@ def apply_admin_config(base: Settings, values: Mapping[str, str]) -> Settings:
         overrides["score_threshold"] = threshold
     if types := _admin_ignored_types(_admin_value(values, ENV_IGNORED_ENTITY_TYPES)):
         overrides["ignored_entity_types"] = types
-    raw = values.get(ENV_ALLOW_PATTERNS)
-    if raw is not None and raw.strip():
-        overrides["allow_patterns"] = tuple(source for source, _ in parse_allow_patterns(raw))
+    if sources := _admin_allow_patterns(_admin_value(values, ENV_ALLOW_PATTERNS)):
+        overrides["allow_patterns"] = sources
     return replace(base, **overrides) if overrides else base
 
 
@@ -492,6 +663,20 @@ def _allow_listed(pattern: regex.Pattern, results: list[RecognizerResult], text:
             if enclosing >= 0 and end <= regions[enclosing][1]:
                 listed.add(index)
     return listed
+
+
+def _keeps_planted(compiled: regex.Pattern) -> str | None:
+    """The value planted in :data:`_ALLOW_PATTERN_PROBE` that ``compiled`` keeps, or None.
+
+    The texts are tried as an analysis tries a pattern, by :func:`_allow_listed` and under its budget; a
+    ``TimeoutError`` means that the pattern is too slow on a text as long as a chunk.
+    """
+    for text, planted in _ALLOW_PATTERN_PROBE:
+        kept = _allow_listed(compiled, list(planted), text)
+        if kept:
+            value = planted[min(kept)]
+            return text[value.start : value.end]
+    return None
 
 
 def filter_results(results: list[RecognizerResult], text: str, settings: Settings) -> list[RecognizerResult]:

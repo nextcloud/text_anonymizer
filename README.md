@@ -77,8 +77,11 @@ environment sets is removed by removing the variable.
   entity is kept as-is when one of them matches its whole text, or when it sits inside a match of one, for example
   public company names. A pattern that matches only part of a longer name does not keep it: `Paris` keeps Paris, not
   Paris Hilton. Within one alternation put the longer alternative first, as in `Nextcloud GmbH|Nextcloud`. A pattern
-  that is invalid, that can match nothing (such as `(Inc\.)?` or `.*`) or that takes too long on a text is ignored
-  with a warning in the ExApp log. Default: none.
+  that is invalid, that stands for any text (it can match nothing, such as `(Inc\.)?` or `.*`, or it matches `.+` or
+  `\w+`, which match a short string of ordinary letters and digits the app tries it on), that would keep one of the
+  made-up names, card numbers, IBANs, phone numbers, IP addresses or digit runs of six or more digits planted in the
+  app's sample text (as `[^\n]{8,}`, `\w{4,}` or `\d{6,}` do), or that takes too long on a text is ignored with a
+  warning in the ExApp log. A pattern names what is to be kept, not a whole kind of personal data. Default: none.
 
 Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see Presidio's
 [list of supported entities](https://presidio.dataprivacystack.org/supported_entities/)).
