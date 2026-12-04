@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any
 
+import batch
 from anonymizer import contains_pii, detect_pii, pseudonymize_text, redact_text
 from batch import LOGGER as BATCH_LOGGER
 from batch import (
@@ -417,6 +418,9 @@ def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
         reason = oversize_detail(node.info.size)
         if reason is not None:
             notify(nc, f"Could not redact {node.name}", f"The file is {reason} and was skipped.")
+            return
+        if batch.is_redacted_copy(node.user_path):
+            nc.notifications.create(f"{node.name} is already a redacted copy")
             return
         # The Files action has no language input surface; English is redact_text's default.
         try:

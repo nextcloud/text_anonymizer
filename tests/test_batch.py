@@ -385,6 +385,19 @@ def _copies_tree():
     return nc, docs
 
 
+def test_single_file_action_on_a_copy_says_that_it_is_one_and_writes_nothing(monkeypatch):
+    """A redacted copy is never redacted again, whatever its age; the user is told that the file is one."""
+    nc, _docs = _copies_tree()
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    for name in ("docs/a (redacted).txt", "docs/a (redacted 2).txt"):
+        main.redact_file(nc, action_info(nc.files.nodes[name], "file"))
+    assert nc.files.uploads == {}
+    assert nc.notifications.created == [
+        ("a (redacted).txt is already a redacted copy", ""),
+        ("a (redacted 2).txt is already a redacted copy", ""),
+    ]
+
+
 def test_single_file_action_is_a_no_op_while_a_copy_is_of_the_current_content(monkeypatch):
     nc, _docs = _copies_tree()
     monkeypatch.setattr(main, "redact_text", fake_redact)
