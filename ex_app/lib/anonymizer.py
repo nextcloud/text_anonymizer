@@ -11,11 +11,13 @@ import logging
 import os
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator
 
 from presidio_analyzer import AnalyzerEngine, RecognizerResult
 from presidio_analyzer.nlp_engine import NlpEngineProvider
 from presidio_analyzer.predefined_recognizers import GLiNERRecognizer
+from presidio_analyzer.recognizer_registry import RecognizerRegistry
 from presidio_anonymizer import AnonymizerEngine
 from presidio_anonymizer.entities import OperatorConfig, OperatorResult
 
@@ -56,8 +58,16 @@ GLINER_ENTITY_MAPPING = {
     "blood type": "BLOOD_TYPE",
 }
 
+# Seconds to wait before the GLiNER model is loaded again after a failed attempt; the last
+# value then repeats.
+GLINER_RETRY_DELAYS = (60, 300, 1800, 3600)
+
 _LOCK = threading.Lock()
 _ENGINES: tuple[AnalyzerEngine, AnonymizerEngine] | None = None
+# The engine in use and, while GLiNER is the requested engine but could not be loaded, the error.
+_ENGINE_STATE: tuple[str, str | None] = (ENGINE_SPACY, None)
+_NEXT_GLINER_ATTEMPT: tuple[float, int] | None = None
+_GLINER_RETRY_RUNNING = False
 _KEEP_OPERATORS = {"DEFAULT": OperatorConfig("keep")}
 # Entity types that turn up in ordinary sentences without identifying anyone, so contains_pii does not count them.
 NON_IDENTIFYING_TYPES = frozenset({"DATE_TIME", "URL"})
@@ -74,28 +84,33 @@ def _requested_engine() -> str:
     return engine
 
 
+def _build_gliner_recognizer() -> GLiNERRecognizer:
+    """The GLiNER recognizer of English; its constructor loads the model."""
+    return GLiNERRecognizer(
+        supported_language="en",
+        model_name=GLINER_MODEL,
+        entity_mapping=GLINER_ENTITY_MAPPING,
+        flat_ner=False,
+        multi_label=True,
+        map_location="cpu",
+    )
+
+
 def _enable_gliner(analyzer: AnalyzerEngine) -> bool:
     """Add the GLiNER recognizer and drop the spaCy NER recognizer.
 
     If loading fails for any reason (gliner package missing, model download unavailable), the spaCy
-    recognizer is kept as the fallback engine.
+    recognizer is kept as the fallback engine and the load is tried again later.
     """
     try:
-        recognizer = GLiNERRecognizer(
-            supported_language="en",
-            model_name=GLINER_MODEL,
-            entity_mapping=GLINER_ENTITY_MAPPING,
-            flat_ner=False,
-            multi_label=True,
-            map_location="cpu",
-        )
-        recognizer.load()
-    except Exception:
+        recognizer = _build_gliner_recognizer()
+    except Exception as error:
         LOGGER.warning(
             "The GLiNER model %s could not be loaded, using the spaCy detection engine",
             GLINER_MODEL,
             exc_info=True,
         )
+        _schedule_gliner_retry(error)
         return False
 
     analyzer.registry.add_recognizer(recognizer)
@@ -105,23 +120,85 @@ def _enable_gliner(analyzer: AnalyzerEngine) -> bool:
 
 def _build_engines() -> tuple[AnalyzerEngine, AnonymizerEngine]:
     """Create the analyzer and the anonymizer with Presidio's default recognizer set."""
+    global _ENGINE_STATE
     nlp_engine = NlpEngineProvider().create_engine()
     analyzer = AnalyzerEngine(nlp_engine=nlp_engine)
-    if _requested_engine() == ENGINE_GLINER:
-        engine = ENGINE_GLINER if _enable_gliner(analyzer) else ENGINE_SPACY
-    else:
-        engine = ENGINE_SPACY
+    engine = ENGINE_SPACY
+    if _requested_engine() == ENGINE_GLINER and _enable_gliner(analyzer):
+        engine = ENGINE_GLINER
+        _ENGINE_STATE = (ENGINE_GLINER, None)
     LOGGER.info("Detection engine: %s", engine)
     return analyzer, AnonymizerEngine()
 
 
+def _schedule_gliner_retry(error: Exception) -> None:
+    """Remember a failed GLiNER load and when to try again. Called with ``_LOCK`` held."""
+    global _NEXT_GLINER_ATTEMPT, _ENGINE_STATE
+    error_class = type(error).__name__
+    recorded = _ENGINE_STATE[1]
+    if recorded is None or recorded.split(":", 1)[0] != error_class:
+        _ENGINE_STATE = (ENGINE_SPACY, f"{error_class}: {error}")
+    if isinstance(error, ImportError):
+        # Without the gliner package no attempt can succeed.
+        _NEXT_GLINER_ATTEMPT = None
+        return
+    index = 0 if _NEXT_GLINER_ATTEMPT is None else min(_NEXT_GLINER_ATTEMPT[1] + 1, len(GLINER_RETRY_DELAYS) - 1)
+    _NEXT_GLINER_ATTEMPT = (time.monotonic() + GLINER_RETRY_DELAYS[index], index)
+
+
 def _get_engines() -> tuple[AnalyzerEngine, AnonymizerEngine]:
-    """Create the Presidio engines on first use, as loading the models takes several seconds."""
+    """The Presidio engines, built on first use as loading the models takes several seconds."""
     global _ENGINES
     with _LOCK:
         if _ENGINES is None:
             _ENGINES = _build_engines()
-        return _ENGINES
+        engines = _ENGINES
+        _start_gliner_retry()
+    return engines
+
+
+def _start_gliner_retry() -> None:
+    """Load the GLiNER model in the background if a failed load is due. Called with ``_LOCK`` held."""
+    global _GLINER_RETRY_RUNNING
+    if _NEXT_GLINER_ATTEMPT is None or _GLINER_RETRY_RUNNING or time.monotonic() < _NEXT_GLINER_ATTEMPT[0]:
+        return
+    _GLINER_RETRY_RUNNING = True
+    threading.Thread(target=_retry_gliner, args=(_ENGINES,), daemon=True).start()
+
+
+def _retry_gliner(fallback: tuple[AnalyzerEngine, AnonymizerEngine]) -> None:
+    """Load the GLiNER model while requests keep using the fallback, then replace it in one step."""
+    global _NEXT_GLINER_ATTEMPT, _ENGINE_STATE, _GLINER_RETRY_RUNNING, _ENGINES
+    fallback_analyzer, anonymizer_engine = fallback
+    try:
+        recognizer = _build_gliner_recognizer()
+        # A new analyzer over the loaded spaCy models: a request that already holds the fallback
+        # analyzer finishes with it, and no recognizer is removed from an analyzer in use.
+        kept = [r for r in fallback_analyzer.registry.recognizers if r.name != "SpacyRecognizer"]
+        registry = RecognizerRegistry(recognizers=[*kept, recognizer])
+        analyzer = AnalyzerEngine(nlp_engine=fallback_analyzer.nlp_engine, registry=registry)
+    except Exception as error:
+        LOGGER.warning(
+            "The GLiNER model %s could not be loaded, using the spaCy detection engine",
+            GLINER_MODEL,
+            exc_info=True,
+        )
+        with _LOCK:
+            _schedule_gliner_retry(error)
+    else:
+        LOGGER.info("The GLiNER model %s is loaded, using the GLiNER detection engine", GLINER_MODEL)
+        with _LOCK:
+            _ENGINES = (analyzer, anonymizer_engine)
+            _NEXT_GLINER_ATTEMPT = None
+            _ENGINE_STATE = (ENGINE_GLINER, None)
+    finally:
+        with _LOCK:
+            _GLINER_RETRY_RUNNING = False
+
+
+def engine_state() -> tuple[str, str | None]:
+    """The engine in use and, while GLiNER could not be loaded, the error of its first failed load."""
+    return _ENGINE_STATE
 
 
 def _chunk_bounds(text: str, max_size: int) -> list[tuple[int, int]]:
