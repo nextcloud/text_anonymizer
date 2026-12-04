@@ -20,7 +20,7 @@ from pathlib import Path
 from huggingface_hub import snapshot_download
 from presidio_analyzer import AnalyzerEngine, RecognizerResult
 from presidio_analyzer.nlp_engine import NlpEngineProvider
-from presidio_analyzer.predefined_recognizers import GLiNERRecognizer
+from presidio_analyzer.predefined_recognizers import GLiNERRecognizer, SpacyRecognizer
 from presidio_analyzer.recognizer_registry import RecognizerRegistry
 from presidio_anonymizer import AnonymizerEngine
 from presidio_anonymizer.entities import OperatorConfig, OperatorResult
@@ -39,6 +39,7 @@ ENGINE_SPACY = "spacy"
 # Zero-shot PII model, Apache-2.0, multilingual, runs on CPU. Its entity labels are mapped to
 # Presidio types; labels without a Presidio equivalent (e.g. "passport number") are omitted
 # because the country-specific regex recognizers with checksums cover those IDs more precisely.
+# The labels of NRP and DATE_TIME stand for two types that the spaCy NER delivers as well.
 GLINER_MODEL = "urchade/gliner_multi_pii-v1"
 GLINER_ENTITY_MAPPING = {
     "person": "PERSON",
@@ -47,6 +48,11 @@ GLINER_ENTITY_MAPPING = {
     "location": "LOCATION",
     "address": "LOCATION",
     "date of birth": "DATE_TIME",
+    "date": "DATE_TIME",
+    "time": "DATE_TIME",
+    "nationality": "NRP",
+    "religion": "NRP",
+    "political group": "NRP",
     "phone number": "PHONE_NUMBER",
     "mobile phone number": "PHONE_NUMBER",
     "landline phone number": "PHONE_NUMBER",
@@ -64,6 +70,8 @@ GLINER_ENTITY_MAPPING = {
     "blood type": "BLOOD_TYPE",
 }
 
+# The types the spaCy NER keeps delivering next to the GLiNER model.
+GLINER_SPACY_ENTITIES = ("NRP", "DATE_TIME")
 # Seconds to wait before the GLiNER model is loaded again after a failed attempt; the last
 # value then repeats.
 GLINER_RETRY_DELAYS = (60, 300, 1800, 3600)
@@ -145,8 +153,20 @@ def _build_gliner_recognizer() -> GLiNERRecognizer:
     )
 
 
+def _use_gliner(analyzer: AnalyzerEngine, recognizer: GLiNERRecognizer) -> None:
+    """Register the GLiNER recognizer and reduce the spaCy NER recognizer to NRP and DATE_TIME.
+
+    The spaCy pipeline runs for every engine, so its spans of these two types come at no cost as a
+    second source next to the labels of the model.
+    """
+    registry = analyzer.registry
+    registry.remove_recognizer("SpacyRecognizer")
+    registry.add_recognizer(SpacyRecognizer(supported_language="en", supported_entities=list(GLINER_SPACY_ENTITIES)))
+    registry.add_recognizer(recognizer)
+
+
 def _enable_gliner(analyzer: AnalyzerEngine) -> bool:
-    """Add the GLiNER recognizer and drop the spaCy NER recognizer.
+    """Switch the analyzer to the GLiNER engine.
 
     If loading fails for any reason (gliner package missing, model download unavailable), the spaCy
     recognizer is kept as the fallback engine and the load is tried again later.
@@ -162,8 +182,7 @@ def _enable_gliner(analyzer: AnalyzerEngine) -> bool:
         _schedule_gliner_retry(error)
         return False
 
-    analyzer.registry.add_recognizer(recognizer)
-    analyzer.registry.remove_recognizer("SpacyRecognizer")
+    _use_gliner(analyzer, recognizer)
     return True
 
 
@@ -226,6 +245,7 @@ def _retry_gliner(fallback: tuple[AnalyzerEngine, AnonymizerEngine]) -> None:
         kept = [r for r in fallback_analyzer.registry.recognizers if r.name != "SpacyRecognizer"]
         registry = RecognizerRegistry(recognizers=[*kept, recognizer])
         analyzer = AnalyzerEngine(nlp_engine=fallback_analyzer.nlp_engine, registry=registry)
+        _use_gliner(analyzer, recognizer)
     except Exception as error:
         LOGGER.warning(
             "The GLiNER model %s could not be loaded, using the spaCy detection engine",
