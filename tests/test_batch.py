@@ -1,0 +1,267 @@
+# SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+"""Tests of the file module and of the "Redact text" action that uses it."""
+
+import datetime
+import posixpath
+import pytest
+from nc_py_api import NextcloudException
+from nc_py_api.files import ActionFileInfo, FsNode
+import batch
+import main
+NO_LIMIT = 10**9
+
+
+def fake_redact(text: str) -> str:
+    return f"<redacted {len(text)} chars>"
+
+
+def _parent_path(user_path: str) -> str:
+    parent = posixpath.dirname(user_path.rstrip("/"))
+    return f"{parent}/" if parent else ""
+
+
+class FakeFiles:
+    """In-memory ``nc.files`` double keyed by user path."""
+
+    #: Nodes default to ADDED_AT while uploads are stamped UPLOADED_AT, so a redacted copy is
+    #: newer than its original like on a real storage.
+    ADDED_AT = datetime.datetime(2026, 1, 1, 12, 0, 0)
+    UPLOADED_AT = datetime.datetime(2026, 1, 1, 13, 0, 0)
+
+    def __init__(self):
+        self.nodes: dict[str, FsNode] = {}
+        self.contents: dict[str, bytes] = {}
+        self.uploads: dict[str, bytes] = {}
+        self.downloads: list[str] = []
+        self._next_id = 1000
+
+    def add_dir(self, user_path: str) -> FsNode:
+        dir_path = user_path.rstrip("/") + "/"
+        node = FsNode(f"files/admin/{dir_path}", fileid=self._next_id, mimetype="httpd/unix-directory")
+        self._next_id += 1
+        self.nodes[dir_path] = node
+        return node
+
+    def add_file(self, user_path: str, content: bytes, mimetype: str, last_modified=None) -> FsNode:
+        node = FsNode(
+            f"files/admin/{user_path}",
+            fileid=self._next_id,
+            mimetype=mimetype,
+            size=len(content),
+            content_length=len(content),
+            last_modified=last_modified or self.ADDED_AT,
+        )
+        self._next_id += 1
+        self.nodes[user_path] = node
+        self.contents[user_path] = content
+        return node
+
+    def listdir(self, path: FsNode) -> list[FsNode]:
+        return [node for user_path, node in self.nodes.items() if _parent_path(user_path) == path.user_path]
+
+    def by_id(self, file_id) -> FsNode | None:
+        for node in self.nodes.values():
+            if str(node.info.fileid) == str(file_id):
+                return node
+        return None
+
+    def by_path(self, user_path: str) -> FsNode:
+        if user_path not in self.nodes:
+            raise NextcloudException(404, "Not Found")
+        return self.nodes[user_path]
+
+    def download(self, node: FsNode) -> bytes:
+        self.downloads.append(node.user_path)
+        return self.contents[node.user_path]
+
+    def upload(self, path: str, content) -> FsNode:
+        data = content.encode() if isinstance(content, str) else content
+        self.uploads[path] = data
+        return self.add_file(path, data, "text/plain", last_modified=self.UPLOADED_AT)
+
+
+class FakeNotifications:
+    def __init__(self):
+        self.created: list[tuple[str, str]] = []
+
+    def create(self, subject: str, message: str = "", **_kwargs) -> str:
+        self.created.append((subject, message))
+        return str(len(self.created))
+
+
+class FakeDropdownMenu:
+    def __init__(self):
+        self.registered: dict[str, dict] = {}
+
+    def register_ex(self, name: str, display_name: str, callback_url: str, **kwargs) -> None:
+        self.registered[name] = {"display_name": display_name, "callback_url": callback_url, **kwargs}
+
+    def unregister(self, name: str, not_fail: bool = True) -> None:
+        self.registered.pop(name, None)
+
+
+class FakeTaskProcessing:
+    def register(self, provider, task_type) -> None:
+        pass
+
+    def unregister(self, provider_id: str) -> None:
+        pass
+
+
+class FakeSettingsUI:
+    def __init__(self):
+        self.forms: list[object] = []
+
+    def register_form(self, form) -> None:
+        self.forms.append(form)
+
+
+class FakeUI:
+    def __init__(self):
+        self.files_dropdown_menu = FakeDropdownMenu()
+        self.settings = FakeSettingsUI()
+
+
+class FakeProviders:
+    def __init__(self):
+        self.task_processing = FakeTaskProcessing()
+
+
+class FakeNc:
+    """Minimal ``NextcloudApp`` double covering the APIs used by the Files actions."""
+
+    def __init__(self):
+        self.files = FakeFiles()
+        self.notifications = FakeNotifications()
+        self.ui = FakeUI()
+        self.providers = FakeProviders()
+        self.logs: list[tuple[int, str]] = []
+        self.user_id = ""
+
+    def set_user(self, user_id: str) -> None:
+        self.user_id = user_id
+
+    def log(self, level, message: str) -> None:
+        self.logs.append((level, message))
+
+
+def build_folder_tree(files: list[tuple[str, bytes, str]]) -> tuple[FakeNc, FsNode]:
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs")
+    nc.files.add_dir("docs/sub")
+    for user_path, content, mimetype in files:
+        nc.files.add_file(user_path, content, mimetype)
+    return nc, docs
+
+
+def action_info(node: FsNode, file_type: str) -> ActionFileInfo:
+    return ActionFileInfo(
+        fileId=node.info.fileid,
+        name=node.name,
+        directory=posixpath.dirname(node.user_path.rstrip("/")),
+        etag="etag",
+        mime=node.info.mimetype,
+        fileType=file_type,
+        size=node.info.size,
+        favorite="false",
+        permissions=31,
+        mtime=0,
+        userId="admin",
+    )
+
+
+def test_path_exists():
+    nc = FakeNc()
+    nc.files.add_file("/a.txt", b"a", "text/plain")
+    assert batch.path_exists(nc, "/a.txt")
+    assert not batch.path_exists(nc, "/b.txt")
+
+
+def test_path_exists_reraises_other_errors():
+    nc = FakeNc()
+
+    def failing_by_path(user_path):
+        raise NextcloudException(500, "Server Error")
+
+    nc.files.by_path = failing_by_path
+    with pytest.raises(NextcloudException):
+        batch.path_exists(nc, "/a.txt")
+
+
+@pytest.mark.parametrize(
+    ("user_path", "existing", "expected"),
+    [
+        ("/notes.txt", (), "/notes (redacted).txt"),
+        ("/dir/notes.md", (), "/dir/notes (redacted).md"),
+        ("/README", (), "/README (redacted)"),
+        ("/notes.txt", ("/notes (redacted).txt",), "/notes (redacted 2).txt"),
+        (
+            "/notes.txt",
+            ("/notes (redacted).txt", "/notes (redacted 2).txt"),
+            "/notes (redacted 3).txt",
+        ),
+        ("/notes (redacted).txt", ("/notes (redacted).txt",), "/notes (redacted 2).txt"),
+        (
+            "/notes (redacted 2).txt",
+            ("/notes (redacted).txt", "/notes (redacted 2).txt"),
+            "/notes (redacted 3).txt",
+        ),
+    ],
+)
+def test_redacted_copy_path(user_path, existing, expected):
+    nc = FakeNc()
+    for path in existing:
+        nc.files.add_file(path, b"copy", "text/plain")
+    assert batch.redacted_copy_path(nc, user_path) == expected
+
+
+def test_single_file_action_still_notifies_per_file(monkeypatch):
+    nc = FakeNc()
+    node = nc.files.add_file("notes.txt", b"call John at 555-0100", "text/plain")
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    main.redact_file(nc, action_info(node, "file"))
+    assert nc.files.uploads["notes (redacted).txt"] == fake_redact("call John at 555-0100").encode()
+    assert nc.notifications.created == [("Redacted copy of notes.txt saved as notes (redacted).txt", "")]
+
+
+def test_single_file_action_skips_oversize_file(monkeypatch):
+    nc = FakeNc()
+    node = nc.files.add_file("big.txt", b"x" * 100, "text/plain")
+    monkeypatch.setenv("TEXT_ANONYMIZER_MAX_FILE_BYTES", "50")
+    main.redact_file(nc, action_info(node, "file"))
+    assert nc.files.uploads == {}
+    assert nc.files.downloads == []
+    assert nc.notifications.created == [
+        ("Could not redact big.txt", "The file is larger than 50 bytes and was skipped.")
+    ]
+
+
+def test_redact_file_runs_twice_on_one_file_writes_one_copy_and_tells_the_second_action(monkeypatch):
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    nc = FakeNc()
+    node = nc.files.add_file("notes.txt", b"Hi John", "text/plain")
+    file_info = action_info(node, "file")
+
+    main.redact_file(nc, file_info)
+    main.redact_file(nc, file_info)
+
+    assert sorted(nc.files.uploads) == ["notes (redacted).txt"]
+    assert nc.notifications.created == [
+        ("Redacted copy of notes.txt saved as notes (redacted).txt", ""),
+        ("A redacted copy of notes.txt is already up to date", ""),
+    ]
+
+
+def test_single_file_action_is_a_no_op_when_the_copy_is_fresh(monkeypatch):
+    nc = FakeNc()
+    node = nc.files.add_file("notes.txt", b"call John at 555-0100", "text/plain")
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    main.redact_file(nc, action_info(node, "file"))
+    assert nc.files.downloads == ["notes.txt"]
+    main.redact_file(nc, action_info(node, "file"))
+    # The repeat neither downloads nor re-uploads; it only reports the up-to-date copy.
+    assert nc.files.downloads == ["notes.txt"]
+    assert list(nc.files.uploads) == ["notes (redacted).txt"]
+    assert nc.notifications.created[-1] == ("A redacted copy of notes.txt is already up to date", "")
