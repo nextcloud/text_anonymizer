@@ -211,5 +211,16 @@ def redact_file_copy(nc: NextcloudApp, node: FsNode, redact: RedactFn) -> str | 
     with COPY_LOCK:
         copy_path = redacted_copy_path(nc, node.user_path)
         copy = nc.files.upload(copy_path, redacted)
-    remember_copy(nc, node, copy, record)
+    try:
+        remember_copy(nc, node, copy, record)
+    except Exception as e:
+        # The copy is saved and right; without its record the next action writes one more, as for any file
+        # without a record.
+        LOGGER.warning(
+            "Saved the redacted copy %s of %s, but could not record the content it was made from (%s): "
+            "the next action on the file writes another copy",
+            copy_path,
+            node.user_path,
+            e,
+        )
     return copy_path
