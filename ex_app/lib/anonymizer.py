@@ -1,17 +1,60 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""PII detection and redaction using Presidio."""
+"""PII detection and redaction using Presidio.
 
+Entities are detected by the GLiNER model by default, with the spaCy NER recognizer kept as a
+fallback engine when GLiNER is disabled or fails to load.
+"""
+
+import logging
+import os
 import re
 import threading
 from collections.abc import Callable, Iterator
 
 from presidio_analyzer import AnalyzerEngine, RecognizerResult
+from presidio_analyzer.nlp_engine import NlpEngineProvider
+from presidio_analyzer.predefined_recognizers import GLiNERRecognizer
 from presidio_anonymizer import AnonymizerEngine
 from presidio_anonymizer.entities import OperatorConfig, OperatorResult
 
 ProgressCallback = Callable[[float], None]
+
+LOGGER = logging.getLogger(__name__)
+
+# Detection engine selection: ENGINE_GLINER (default) or ENGINE_SPACY.
+ENGINE_ENV_VAR = "TEXT_ANONYMIZER_ENGINE"
+ENGINE_GLINER = "gliner"
+ENGINE_SPACY = "spacy"
+
+# Zero-shot PII model, Apache-2.0, multilingual, runs on CPU. Its entity labels are mapped to
+# Presidio types; labels without a Presidio equivalent (e.g. "passport number") are omitted
+# because the country-specific regex recognizers with checksums cover those IDs more precisely.
+GLINER_MODEL = "urchade/gliner_multi_pii-v1"
+GLINER_ENTITY_MAPPING = {
+    "person": "PERSON",
+    "name": "PERSON",
+    "organization": "ORGANIZATION",
+    "location": "LOCATION",
+    "address": "LOCATION",
+    "date of birth": "DATE_TIME",
+    "phone number": "PHONE_NUMBER",
+    "mobile phone number": "PHONE_NUMBER",
+    "landline phone number": "PHONE_NUMBER",
+    "fax number": "PHONE_NUMBER",
+    "email": "EMAIL_ADDRESS",
+    "email address": "EMAIL_ADDRESS",
+    "iban": "IBAN",
+    "credit card number": "CREDIT_CARD",
+    "bank account number": "BANK_ACCOUNT",
+    "ip address": "IP_ADDRESS",
+    "username": "USERNAME",
+    "social media handle": "USERNAME",
+    "medication": "MEDICATION",
+    "medical condition": "MEDICAL_CONDITION",
+    "blood type": "BLOOD_TYPE",
+}
 
 _LOCK = threading.Lock()
 _ENGINES: tuple[AnalyzerEngine, AnonymizerEngine] | None = None
@@ -22,12 +65,62 @@ NON_IDENTIFYING_TYPES = frozenset({"DATE_TIME", "URL"})
 CHUNK_SIZE = 10_000
 
 
+def _requested_engine() -> str:
+    """Read the detection engine choice from the environment, defaulting to GLiNER."""
+    engine = os.environ.get(ENGINE_ENV_VAR, ENGINE_GLINER).strip().lower()
+    if engine not in (ENGINE_GLINER, ENGINE_SPACY):
+        LOGGER.warning("Unknown %s value %r, using the %s engine", ENGINE_ENV_VAR, engine, ENGINE_GLINER)
+        return ENGINE_GLINER
+    return engine
+
+
+def _enable_gliner(analyzer: AnalyzerEngine) -> bool:
+    """Add the GLiNER recognizer and drop the spaCy NER recognizer.
+
+    If loading fails for any reason (gliner package missing, model download unavailable), the spaCy
+    recognizer is kept as the fallback engine.
+    """
+    try:
+        recognizer = GLiNERRecognizer(
+            supported_language="en",
+            model_name=GLINER_MODEL,
+            entity_mapping=GLINER_ENTITY_MAPPING,
+            flat_ner=False,
+            multi_label=True,
+            map_location="cpu",
+        )
+        recognizer.load()
+    except Exception:
+        LOGGER.warning(
+            "The GLiNER model %s could not be loaded, using the spaCy detection engine",
+            GLINER_MODEL,
+            exc_info=True,
+        )
+        return False
+
+    analyzer.registry.add_recognizer(recognizer)
+    analyzer.registry.remove_recognizer("SpacyRecognizer")
+    return True
+
+
+def _build_engines() -> tuple[AnalyzerEngine, AnonymizerEngine]:
+    """Create the analyzer and the anonymizer with Presidio's default recognizer set."""
+    nlp_engine = NlpEngineProvider().create_engine()
+    analyzer = AnalyzerEngine(nlp_engine=nlp_engine)
+    if _requested_engine() == ENGINE_GLINER:
+        engine = ENGINE_GLINER if _enable_gliner(analyzer) else ENGINE_SPACY
+    else:
+        engine = ENGINE_SPACY
+    LOGGER.info("Detection engine: %s", engine)
+    return analyzer, AnonymizerEngine()
+
+
 def _get_engines() -> tuple[AnalyzerEngine, AnonymizerEngine]:
-    """Create the Presidio engines on first use, as loading the spaCy model takes several seconds."""
+    """Create the Presidio engines on first use, as loading the models takes several seconds."""
     global _ENGINES
     with _LOCK:
         if _ENGINES is None:
-            _ENGINES = (AnalyzerEngine(), AnonymizerEngine())
+            _ENGINES = _build_engines()
         return _ENGINES
 
 

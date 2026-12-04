@@ -34,6 +34,11 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python3 -m pip install --root-user-action=ignore --no-deps \
         "en_core_web_lg @ ${SPACY_MODEL_URL}#sha256=${SPACY_MODEL_SHA256}"
 
+# The GLiNER model weights (urchade/gliner_multi_pii-v1) are not baked into the image: the
+# Hugging Face hub is unreachable at build time in some environments, so the weights are
+# downloaded on first use and cached under ~/.cache/huggingface; the first task after a
+# fresh start pays the download, later starts reuse the cache.
+
 # Download and install FRP client with checksum verification
 # FRP version and checksums - update these when upgrading
 ARG FRP_VERSION=0.71.1
