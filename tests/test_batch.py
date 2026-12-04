@@ -5,6 +5,7 @@
 
 import dataclasses
 import datetime
+import json
 import posixpath
 import re
 from pathlib import Path
@@ -458,6 +459,23 @@ def test_single_file_action_is_a_no_op_when_the_copy_is_fresh(monkeypatch):
     assert nc.files.downloads == ["notes.txt"]
     assert list(nc.files.uploads) == ["notes (redacted).txt"]
     assert nc.notifications.created[-1] == ("A redacted copy of notes.txt is already up to date", "")
+
+
+def test_a_single_file_action_decides_on_the_file_as_it_is_in_the_listing(monkeypatch):
+    """The node an action started with can be older than the listing made for the check.
+
+    The file may have changed since, and its copy is not current then.
+    """
+    nc, _docs, original = _redacted_once()
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    edited = edit(nc, "docs/a.txt", b"one edited")
+    copy_path = batch.redact_file_copy(nc, original, fake_redact)
+    assert copy_path == "docs/a (redacted 2).txt"
+    copy_id = nc.files.nodes["docs/a (redacted 2).txt"].file_id
+    assert json.loads(nc.appconfig_ex.values[batch.RECORD_KEY_PREFIX + str(original.info.fileid)]) == {
+        "etag": edited.etag_unquoted,
+        "copies": [copy_id],
+    }
 
 
 class UnwritableRecords(FakeAppConfig):

@@ -198,14 +198,21 @@ def redacted_copy_is_fresh(node: FsNode, copies: dict[str, list[FsNode]], record
 def redact_file_copy(nc: NextcloudApp, node: FsNode, redact: RedactFn) -> str | None:
     """Write a redacted copy of ``node`` next to the original and return the copy's path.
 
-    Returns ``None`` when a copy is up to date by then. The check runs against a new listing and a new record,
-    because another action may have written the copy since ``node`` was found. The name of the copy is chosen
-    after the analysis and while ``COPY_LOCK`` is held, until the copy is written.
+    Returns ``None`` when a copy is up to date by then. Everything that decides is read before the file is
+    downloaded, as another action on the file may have happened since ``node`` was found: the record as it is
+    now, which the new copy is added to, and the file itself, so that the record carries the etag of the content
+    that is copied. The folder is listed to find the copies of the file, and the file is taken from that listing.
+    The name of the copy is chosen after the analysis and while ``COPY_LOCK`` is held, until the copy is written.
     """
-    copies = redacted_copies_by_original(nc.files.listdir(posixpath.dirname(node.user_path)))
     record = copy_records(nc, [node]).get(node.info.fileid)
+    nodes = nc.files.listdir(posixpath.dirname(node.user_path))
+    copies = redacted_copies_by_original(nodes)
+    node = next((found for found in nodes if found.info.fileid == node.info.fileid), node)
     if redacted_copy_is_fresh(node, copies, record):
         return None
+    # The file is looked up before its content is read: a change in between leaves the record older than the
+    # file, so the next action writes one more copy; looked up after, a copy of the older content would be
+    # taken for current.
     text = download_text(nc, node)
     redacted = redact(text)
     with COPY_LOCK:
