@@ -10,8 +10,8 @@ import os
 import posixpath
 import re
 import threading
-from collections.abc import Callable, Iterable
-from contextlib import suppress
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 
 from anonymizer import redact_text
@@ -56,11 +56,6 @@ ProgressCallback = Callable[[int, int, str], None]
 STATUS_REDACTED = "redacted"
 STATUS_FAILED = "failed"
 STATUS_SKIPPED = "skipped"
-
-
-# Held from choosing the name of a copy until it is written: two file actions running at the same time in this
-# process thus never write the same copy. The analysis runs outside of it.
-COPY_LOCK = threading.Lock()
 
 
 @functools.cache
@@ -150,18 +145,23 @@ def canonical_redacted_copy_path(user_path: str) -> str:
     return _redacted_copy_path(user_path, " (redacted)")
 
 
+def _free_copy_path(user_path: str, taken: Callable[[str], bool]) -> str:
+    """The first candidate path for the redacted copy of ``user_path`` that ``taken`` does not report as taken."""
+    candidate = canonical_redacted_copy_path(user_path)
+    counter = 2
+    while taken(candidate):
+        candidate = _redacted_copy_path(user_path, f" (redacted {counter})")
+        counter += 1
+    return candidate
+
+
 def redacted_copy_path(nc: NextcloudApp, user_path: str) -> str:
     """Return a free path next to ``user_path`` for the redacted copy, e.g. ``notes (redacted).txt``.
 
     A taken candidate is numbered: an original that is redacted again while ``notes (redacted).txt``
     exists gets ``notes (redacted 2).txt``.
     """
-    candidate = canonical_redacted_copy_path(user_path)
-    counter = 2
-    while path_exists(nc, candidate):
-        candidate = _redacted_copy_path(user_path, f" (redacted {counter})")
-        counter += 1
-    return candidate
+    return _free_copy_path(user_path, lambda candidate: path_exists(nc, candidate))
 
 
 def _original_path(user_path: str) -> str:
@@ -315,56 +315,89 @@ def collect_text_files(
     return files, oversize, copies, unreadable
 
 
+# An original is redacted while the lock of its file id is held, so that two actions on the same file, such as
+# a folder run and a file action on a file of that folder, never write the same copy. The locks live in this
+# process only: they cover the actions that run in the threads of one ExApp process.
+_FILE_LOCKS: dict[int, tuple[threading.Lock, int]] = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _file_lock(file_id: int) -> Iterator[None]:
+    """Hold the lock of the file while the block runs; the lock goes once its last holder and waiter are gone."""
+    with _FILE_LOCKS_GUARD:
+        lock, users = _FILE_LOCKS.get(file_id, (threading.Lock(), 0))
+        _FILE_LOCKS[file_id] = (lock, users + 1)
+    try:
+        with lock:
+            yield
+    finally:
+        with _FILE_LOCKS_GUARD:
+            lock, users = _FILE_LOCKS[file_id]
+            if users == 1:
+                del _FILE_LOCKS[file_id]
+            else:
+                _FILE_LOCKS[file_id] = (lock, users - 1)
+
+
 def redact_file_copy(
     nc: NextcloudApp,
     node: FsNode,
     redact: RedactFn,
+    copies: dict[str, list[FsNode]] | None = None,
     max_bytes: int | None = None,
 ) -> str | None:
     """Write a redacted copy of ``node`` next to the original and return the copy's path.
 
-    Returns ``None`` when a copy is up to date by then. Everything that decides is read before the file is
-    downloaded, as another action on the file may have happened since ``node`` was found: the record as it is
-    now, which the new copy is added to, and the file itself, so that the record carries the etag of the content
-    that is copied. The folder is listed to find the copies of the file, and the file is taken from that listing.
-    The name of the copy is chosen after the analysis and while ``COPY_LOCK`` is held, until the copy is written.
+    Returns ``None`` when a copy is up to date by then. The check runs under the lock of the original, because
+    another action may have written the copy since ``node`` was found: against a new listing and a new record,
+    or, when ``copies`` is the index of the listing that found ``node``, only if the first free path is no longer
+    the one that index announces, i.e. if a copy appeared since.
 
     Raises ``OversizeFileError`` when the file is over ``max_bytes`` (the configured limit by default), as it was
-    given or as it is found in the listing: nothing is read then.
+    given or as it is found under the lock: nothing is read then.
     """
     reason = oversize_detail(node.info.size, max_bytes)
     if reason is not None:
         raise OversizeFileError(reason)
-    record = copy_records(nc, [node]).get(node.info.fileid)
-    nodes = nc.files.listdir(posixpath.dirname(node.user_path))
-    copies = redacted_copies_by_original(nodes)
-    node = next((found for found in nodes if found.info.fileid == node.info.fileid), node)
-    if redacted_copy_is_fresh(node, copies, record):
-        return None
-    # The file is looked up before its content is read: a change in between leaves the record older than the
-    # file, so the next action writes one more copy; looked up after, a copy of the older content would be
-    # taken for current.
-    reason = oversize_detail(node.info.size, max_bytes)
-    if reason is not None:
-        raise OversizeFileError(reason)
-    text = download_text(nc, node)
-    redacted = redact(text)
-    with COPY_LOCK:
-        copy_path = redacted_copy_path(nc, node.user_path)
-        copy = nc.files.upload(copy_path, redacted)
-    try:
-        remember_copy(nc, node, copy, record)
-    except Exception as e:
-        # The copy is saved and right; without its record the next action writes one more, as for any file
-        # without a record.
-        LOGGER.warning(
-            "Saved the redacted copy %s of %s, but could not record the content it was made from (%s): "
-            "the next action on the file writes another copy",
-            copy_path,
-            node.user_path,
-            e,
-        )
-    return copy_path
+    with _file_lock(node.info.fileid):
+        record = copy_records(nc, [node]).get(node.info.fileid)
+        if copies is None:
+            nodes = nc.files.listdir(posixpath.dirname(node.user_path))
+            copies = redacted_copies_by_original(nodes)
+            node = next((found for found in nodes if found.info.fileid == node.info.fileid), node)
+            if redacted_copy_is_fresh(node, copies, record):
+                return None
+            copy_path = redacted_copy_path(nc, node.user_path)
+        else:
+            copy_path = redacted_copy_path(nc, node.user_path)
+            taken = {copy.user_path for copy in copies.get(node.user_path, [])}
+            if copy_path != _free_copy_path(node.user_path, taken.__contains__):
+                # A copy appeared since the listing: decide again, on the folder and the record as they are now.
+                copies = redacted_copies_by_original(nc.files.listdir(posixpath.dirname(node.user_path)))
+                if redacted_copy_is_fresh(node, copies, record):
+                    return None
+        # The file is looked up before its content is read: a change in between leaves the record older than the
+        # file, so the next action writes one more copy; looked up after, a copy of the older content would be
+        # taken for current.
+        reason = oversize_detail(node.info.size, max_bytes)
+        if reason is not None:
+            raise OversizeFileError(reason)
+        text = download_text(nc, node)
+        copy = nc.files.upload(copy_path, redact(text))
+        try:
+            remember_copy(nc, node, copy, record)
+        except Exception as e:
+            # The copy is saved and right; without its record the next action writes one more, as for any file
+            # without a record.
+            LOGGER.warning(
+                "Saved the redacted copy %s of %s, but could not record the content it was made from (%s): "
+                "the next action on the file writes another copy",
+                copy_path,
+                node.user_path,
+                e,
+            )
+        return copy_path
 
 
 def redact_folder(
@@ -408,7 +441,7 @@ def redact_folder(
             if redacted_copy_is_fresh(node, copies, records.get(node.info.fileid)):
                 report.results.append(FileResult(node, STATUS_SKIPPED, "a redacted copy is already up to date"))
                 continue
-            detail = redact_file_copy(nc, node, redact)
+            detail = redact_file_copy(nc, node, redact, copies)
         except NotUtf8Error:
             report.results.append(FileResult(node, STATUS_FAILED, "not a UTF-8 encoded text file"))
         except Exception as e:

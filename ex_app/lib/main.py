@@ -4,6 +4,7 @@
 """ExApp server providing TaskProcessing tasks and Files actions for detecting, redacting and pseudonymizing PII."""
 
 import asyncio
+import functools
 import json
 import logging
 import logging.handlers
@@ -539,30 +540,36 @@ def notify_batch_summary(nc: NextcloudApp, report: BatchReport) -> None:
     notify(nc, f"Redacted text files in {report.folder_name}", message)
 
 
-# Files actions run as background tasks, and a double click can dispatch the same action twice
-# within about a second; duplicate dispatches are serialized per node, so one pass redacts and
-# the repeat hits the fresh-copy guard instead of racing it into duplicate copies.
-_ACTION_LOCKS: dict[int, threading.Lock] = {}
-_ACTION_LOCKS_GUARD = threading.Lock()
+# Files actions run as background tasks, and a double click can dispatch the same action twice within about a
+# second. A second action on the same node of the same user is dropped while the first one runs: it could only
+# wait for the first one and then report its files as skipped. Copies are kept unique by the lock of each
+# original file (see ``redact_file_copy``), which also covers a folder run and a file action on one file.
+_ACTIONS_RUNNING: set[tuple[str, int]] = set()
+_ACTIONS_RUNNING_GUARD = threading.Lock()
 
 
-def _action_lock(file_id: int) -> threading.Lock:
-    """The process-wide lock serializing redaction actions for one node."""
-    with _ACTION_LOCKS_GUARD:
-        if file_id not in _ACTION_LOCKS:
-            _ACTION_LOCKS[file_id] = threading.Lock()
-        return _ACTION_LOCKS[file_id]
+def _run_once_per_node(user_id: str, file_id: int, action: Callable[[], None]) -> None:
+    """Run ``action`` unless an action on the same node of the same user runs already."""
+    with _ACTIONS_RUNNING_GUARD:
+        if (user_id, file_id) in _ACTIONS_RUNNING:
+            return
+        _ACTIONS_RUNNING.add((user_id, file_id))
+    try:
+        action()
+    finally:
+        with _ACTIONS_RUNNING_GUARD:
+            _ACTIONS_RUNNING.discard((user_id, file_id))
 
 
-def redact_file_or_folder(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
-    """Run the action of the redact route on ``file_info``: the folder action on a folder, the file action on a file."""
-    with _action_lock(file_info.fileId):
+def redact_files(user_id: str, files: list[ActionFileInfo]) -> None:
+    nc = NextcloudApp()
+    nc.set_user(user_id)
+    log_at_nextcloud_level(nc)  # the capabilities of the user are fetched by set_user; this costs no request
+    for file_info in files:
         # AppAPI's Files payload reports directories as "folder" (current files plugin)
         # or "dir" (older payloads); both dispatch to the folder action.
-        if file_info.fileType.lower() in ("dir", "folder"):
-            redact_folder_action(nc, file_info)
-        else:
-            redact_file(nc, file_info)
+        redact = redact_folder_action if file_info.fileType.lower() in ("dir", "folder") else redact_file
+        _run_once_per_node(user_id, file_info.fileId, functools.partial(redact, nc, file_info))
 
 
 def process_files(
@@ -582,7 +589,7 @@ async def redact_file_action(
     nc: Annotated[AsyncNextcloudApp, Depends(anc_app)],
     background_tasks: BackgroundTasks,
 ):
-    background_tasks.add_task(process_files, await nc.user, files.files, redact_file_or_folder)
+    background_tasks.add_task(redact_files, await nc.user, files.files)
     return JSONResponse(content={})
 
 
