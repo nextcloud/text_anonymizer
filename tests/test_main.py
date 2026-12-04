@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import main
 import pytest
+from config import ENV_SCORE_THRESHOLD
 from fakes import make_async_nc
 from nc_py_api import NextcloudException
 from nc_py_api.files import ActionFileInfo
@@ -526,23 +527,29 @@ def test_wait_for_trigger(events):
 
 
 def test_process_task_reports_output_and_progress(monkeypatch):
-    def handler(task_input, on_progress):
+    seen = []
+
+    def handler(task_input, on_progress, settings):
+        seen.append(settings)
         on_progress(50.0)
         on_progress(100.0)
         return {"output": task_input["input"].upper()}
 
     monkeypatch.setitem(main.TASK_HANDLERS, "text_anonymizer:redact_pii", handler)
     nc = make_async_nc()
+    nc.appconfig_ex.get_values = AsyncMock(return_value=[SimpleNamespace(key=ENV_SCORE_THRESHOLD, value="0.7")])
     task = {"id": 7, "type": "text_anonymizer:redact_pii", "input": {"input": "hello"}}
 
     asyncio.run(main.process_task(nc, task))
 
     assert [call.args for call in nc.providers.task_processing.set_progress.await_args_list] == [(7, 50.0), (7, 100.0)]
     nc.providers.task_processing.report_result.assert_awaited_once_with(7, {"output": "HELLO"})
+    # the handler runs with the settings resolved for the task: the admin values over the environment
+    assert [resolved.score_threshold for resolved in seen] == [0.7]
 
 
 def test_process_task_reports_error(monkeypatch):
-    def handler(text, on_progress):
+    def handler(text, on_progress, settings):
         raise ValueError("bad input")
 
     monkeypatch.setitem(main.TASK_HANDLERS, "text_anonymizer:detect_pii", handler)
