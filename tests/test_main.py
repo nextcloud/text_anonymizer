@@ -244,7 +244,13 @@ def test_pseudonymize_file_non_utf8(monkeypatch):
 
 
 def test_redact_file_uploads_redacted_copy(monkeypatch):
-    monkeypatch.setattr(main, "redact_text", lambda text: text.replace("John", "<PERSON>"))
+    redactions = []
+
+    def redact_text(text, language, foreign_identifiers):
+        redactions.append((language, foreign_identifiers))
+        return text.replace("John", "<PERSON>")
+
+    monkeypatch.setattr(main, "redact_text", redact_text)
     nc = make_nc()
     node = nc.files.by_id.return_value
     node.is_dir = False
@@ -260,6 +266,9 @@ def test_redact_file_uploads_redacted_copy(monkeypatch):
     nc.files.by_id.assert_called_once_with(42)
     nc.files.upload.assert_called_once_with("/dir/notes (redacted).txt", "Hi <PERSON>")
     nc.notifications.create.assert_called_once_with("Redacted copy of notes.txt saved as notes (redacted).txt", "")
+    # The Files action has no language input: the text decides its language, and the identifiers of every
+    # supported language are redacted.
+    assert redactions == [(None, True)]
 
 
 @pytest.mark.parametrize("is_dir", [None, True])
@@ -306,7 +315,7 @@ def test_redact_file_unexpected_error():
 def in_both_together(step):
     """Wrap the analysis ``step`` so that two runs are inside it together: each waits for the other, for up to 5 s."""
     barrier = threading.Barrier(2, timeout=5)
-    return lambda text: (barrier.wait(), step(text))[1]
+    return lambda text, **kwargs: (barrier.wait(), step(text, **kwargs))[1]
 
 
 def hold_first_upload(nc: FolderNc) -> tuple[threading.Event, threading.Event]:
@@ -396,7 +405,7 @@ def test_process_files_goes_on_when_a_notification_fails(monkeypatch, caplog, ha
     nc = make_nc()
     nc.notifications.create.side_effect = NextcloudException(412, "Missing capability")
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
-    monkeypatch.setattr(main, "redact_text", lambda text: text)
+    monkeypatch.setattr(main, "redact_text", lambda text, **kwargs: text)
     monkeypatch.setattr(main, "pseudonymize_text", lambda text: (text, {}))
     node = nc.files.by_id.return_value
     node.is_dir = outcome == "missing"
@@ -432,7 +441,7 @@ def make_action_nc(monkeypatch, raising_in: str) -> MagicMock:
         monkeypatch.setattr(main, "redact_text", MagicMock(side_effect=decode_error))
         monkeypatch.setattr(main, "pseudonymize_text", MagicMock(side_effect=decode_error))
     else:
-        monkeypatch.setattr(main, "redact_text", lambda text: text)
+        monkeypatch.setattr(main, "redact_text", lambda text, **kwargs: text)
         monkeypatch.setattr(main, "pseudonymize_text", lambda text: (text, {"<PERSON_1>": "John"}))
         nc.files.upload.side_effect = decode_error if raising_in == "upload of the copy" else [None, decode_error]
     return nc

@@ -580,6 +580,14 @@ def notify(nc: NextcloudApp, subject: str, message: str = "") -> None:
         LOGGER.warning("Could not notify the user, %s: %s", subject, e)
 
 
+def redact_in_its_language(text: str) -> str:
+    """Redact the text of a file: the Files actions have no language input, so the text decides its language.
+
+    The identifiers of every supported language are redacted wherever the language of the text found nothing.
+    """
+    return redact_text(text, language=None, foreign_identifiers=True)
+
+
 def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
     """Write a redacted copy of the file next to the original and notify the user of the outcome."""
     failure = f"Could not redact {file_info.name}"
@@ -591,9 +599,8 @@ def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
         if batch.is_redacted_copy(node.user_path):
             nc.notifications.create(f"{node.name} is already a redacted copy")
             return
-        # The Files action has no language input surface; English is redact_text's default.
         try:
-            copy_path = redact_file_copy(nc, node, redact_text)
+            copy_path = redact_file_copy(nc, node, redact_in_its_language)
         except OversizeFileError as e:
             notify(nc, f"Could not redact {node.name}", f"The file is {e.reason} and was skipped.")
             return
@@ -662,9 +669,8 @@ def redact_folder_action(nc: NextcloudApp, dir_info: ActionFileInfo) -> None:
             )
             return
         # A Files action has no task ID, so task progress cannot be reported through TaskProcessing;
-        # each file is reported through the progress callback instead. Files actions also have no
-        # language input surface, so the batch runs the default English pipeline.
-        report = redact_folder(nc, node, on_progress=_log_batch_progress)
+        # each file is reported through the progress callback instead.
+        report = redact_folder(nc, node, redact=redact_in_its_language, on_progress=_log_batch_progress)
         notify_batch_summary(nc, report)
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to redact text files in {dir_info.fileId}: {e}")
