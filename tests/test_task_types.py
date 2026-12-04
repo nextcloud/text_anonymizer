@@ -231,13 +231,14 @@ def test_redact_handler_with_explicit_mode_reports_no_mapping(monkeypatch) -> No
 def test_redact_task_mode_and_mapping_shapes() -> None:
     provider = main.REDACT_PII_PROVIDER
     assert [(d.name, d.description, d.shape_type) for d in provider.optional_input_shape] == [
+        ("language", "Language of the text", ShapeType.ENUM),
         ("mode", "Redaction mode", ShapeType.ENUM),
     ]
     assert [(v.name, v.value) for v in provider.optional_input_shape_enum_values["mode"]] == [
         ("Simple", "simple"),
         ("Reversible", "reversible"),
     ]
-    assert provider.optional_input_shape_defaults == {"mode": "simple"}
+    assert provider.optional_input_shape_defaults == {"language": "en", "mode": "simple"}
     assert [(d.name, d.description, d.shape_type) for d in provider.optional_output_shape] == [
         ("mapping", "JSON object mapping", ShapeType.TEXT),
     ]

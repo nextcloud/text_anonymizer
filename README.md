@@ -63,8 +63,8 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
 
 ## Limitations
 
-- **English only.** Texts in other languages are analyzed with the English model and recognizers, so many entities
-  will be missed.
+- **Currently supports English and German only.** Texts in other languages are analyzed with the English model and
+  recognizers, so many entities will be missed.
 - **The GLiNER engine downloads its model.** About 1.2 GB are fetched from the Hugging Face Hub while the app is
   initialized and kept in the app's persistent storage. If the Hub is unreachable, the spaCy engine is used instead
   and the download is tried again later, after a minute at first and at most once an hour;

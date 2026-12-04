@@ -54,6 +54,17 @@ from nc_py_api.files import ActionFileInfo, ActionFileInfoEx, FsNode
 
 LOGGER = logging.getLogger(__name__)
 
+# Optional language selector shared by both task types; English is the default.
+LANGUAGE_INPUT = ShapeDescriptor(
+    name="language",
+    description="Language of the text",
+    shape_type=ShapeType.ENUM,
+)
+LANGUAGE_ENUM_VALUES = {
+    "language": [ShapeEnumValue(name="English", value="en"), ShapeEnumValue(name="Deutsch", value="de")],
+}
+LANGUAGE_DEFAULTS = {"language": "en"}
+
 
 # The app's log lines are sent to Nextcloud from a thread of their own, so that no thread that logs waits
 # for the request: neither the event loop, which must stay free for AppAPI's heartbeat, nor a folder run
@@ -255,6 +266,9 @@ DETECT_PII_PROVIDER = TaskProcessingProvider(
     id=DETECT_PII_TASK_TYPE.id,
     name="TextAnonymizer PII Detector",
     task_type=DETECT_PII_TASK_TYPE.id,
+    optional_input_shape=[LANGUAGE_INPUT],
+    optional_input_shape_enum_values=LANGUAGE_ENUM_VALUES,
+    optional_input_shape_defaults=LANGUAGE_DEFAULTS,
 )
 
 REDACT_PII_TASK_TYPE = TaskType(
@@ -269,15 +283,17 @@ REDACT_PII_PROVIDER = TaskProcessingProvider(
     name="TextAnonymizer PII Redactor",
     task_type=REDACT_PII_TASK_TYPE.id,
     optional_input_shape=[
+        LANGUAGE_INPUT,
         ShapeDescriptor(name="mode", description="Redaction mode", shape_type=ShapeType.ENUM),
     ],
     optional_input_shape_enum_values={
+        **LANGUAGE_ENUM_VALUES,
         "mode": [
             ShapeEnumValue(name="Simple", value="simple"),
             ShapeEnumValue(name="Reversible", value="reversible"),
         ],
     },
-    optional_input_shape_defaults={"mode": "simple"},
+    optional_input_shape_defaults={**LANGUAGE_DEFAULTS, "mode": "simple"},
     optional_output_shape=[
         ShapeDescriptor(
             name="mapping",
@@ -311,8 +327,17 @@ CONTAINS_PII_PROVIDER = TaskProcessingProvider(
 )
 
 
+def _task_language(task_input: dict[str, Any]) -> str:
+    """The optional language input, defaulting to English (the declared shape default)."""
+    return task_input.get("language") or "en"
+
+
 def handle_detect_pii(task_input: dict[str, Any], on_progress=None) -> dict[str, str]:
-    return {"output": detect_pii(task_input["input"], on_progress=on_progress)}
+    return {
+        "output": detect_pii(
+            task_input["input"], language=_task_language(task_input), on_progress=on_progress
+        )
+    }
 
 
 def handle_contains_pii(task_input: dict[str, Any], on_progress=None) -> dict[str, str]:
@@ -321,9 +346,15 @@ def handle_contains_pii(task_input: dict[str, Any], on_progress=None) -> dict[st
 
 def handle_redact_pii(task_input: dict[str, Any], on_progress=None) -> dict[str, str]:
     if task_input.get("mode", "simple") == "reversible":
-        output, mapping = pseudonymize_text(task_input["input"], on_progress=on_progress)
+        output, mapping = pseudonymize_text(
+            task_input["input"], language=_task_language(task_input), on_progress=on_progress
+        )
         return {"output": output, "mapping": json.dumps(mapping, ensure_ascii=False)}
-    return {"output": redact_text(task_input["input"], on_progress=on_progress)}
+    return {
+        "output": redact_text(
+            task_input["input"], language=_task_language(task_input), on_progress=on_progress
+        )
+    }
 
 
 TASK_PROCESSING_PROVIDERS = [

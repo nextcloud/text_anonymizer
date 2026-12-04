@@ -4,9 +4,11 @@
 """PII detection and redaction using Presidio.
 
 Entities are detected by the GLiNER model by default, with the spaCy NER recognizer kept as a
-fallback engine when GLiNER is disabled or fails to load.
+fallback engine when GLiNER is disabled or fails to load. English and German are supported;
+German adds its own spaCy model and the DE_* recognizer pack.
 """
 
+import copy
 import json
 import logging
 import os
@@ -17,10 +19,26 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from presidio_analyzer import AnalyzerEngine, RecognizerResult
 from presidio_analyzer.nlp_engine import NlpEngineProvider
-from presidio_analyzer.predefined_recognizers import GLiNERRecognizer, SpacyRecognizer
+from presidio_analyzer.predefined_recognizers import (
+    DeBsnrRecognizer,
+    DeFuehrerscheinRecognizer,
+    DeHandelsregisterRecognizer,
+    DeHealthInsuranceRecognizer,
+    DeIdCardRecognizer,
+    DeKfzRecognizer,
+    DeLanrRecognizer,
+    DePassportRecognizer,
+    DeSocialSecurityRecognizer,
+    DeTaxIdRecognizer,
+    DeTaxNumberRecognizer,
+    DeVatIdRecognizer,
+    GLiNERRecognizer,
+    SpacyRecognizer,
+)
 from presidio_analyzer.recognizer_registry import RecognizerRegistry
 from presidio_anonymizer import AnonymizerEngine
 from presidio_anonymizer.entities import OperatorConfig, OperatorResult
+from spacy.util import is_package
 from tqdm import tqdm
 
 ProgressCallback = Callable[[float], None]
@@ -68,6 +86,24 @@ GLINER_ENTITY_MAPPING = {
     "blood type": "BLOOD_TYPE",
 }
 
+LANGUAGE_MODELS = {"en": "en_core_web_lg", "de": "de_core_news_lg"}
+# German recognizer pack shipped with Presidio 2.2.363+. DePlzRecognizer is left out: a German
+# postal code matches any five digits, and the official Presidio German recipe flags it as a
+# false-positive risk unless detection thresholds are tuned.
+GERMAN_RECOGNIZERS = (
+    DeBsnrRecognizer,
+    DeFuehrerscheinRecognizer,
+    DeHandelsregisterRecognizer,
+    DeHealthInsuranceRecognizer,
+    DeIdCardRecognizer,
+    DeKfzRecognizer,
+    DeLanrRecognizer,
+    DePassportRecognizer,
+    DeSocialSecurityRecognizer,
+    DeTaxIdRecognizer,
+    DeTaxNumberRecognizer,
+    DeVatIdRecognizer,
+)
 # The types the spaCy NER keeps delivering next to the GLiNER model.
 GLINER_SPACY_ENTITIES = ("NRP", "DATE_TIME")
 # Seconds to wait before the GLiNER model is loaded again after a failed attempt; the last
@@ -103,6 +139,19 @@ def _requested_engine() -> str:
             LOGGER.warning("Unknown %s value %r, using the %s engine", ENGINE_ENV_VAR, engine, ENGINE_GLINER)
         return ENGINE_GLINER
     return engine
+
+
+def _supported_languages() -> list[str]:
+    """List the languages that have an installed spaCy model, always including English."""
+    languages = ["en"]
+    if is_package(LANGUAGE_MODELS["de"]):
+        languages.append("de")
+    else:
+        LOGGER.warning(
+            "The %s model is not installed, German texts are analyzed with the English pipeline",
+            LANGUAGE_MODELS["de"],
+        )
+    return languages
 
 
 def model_cache_dir() -> str | None:
@@ -187,14 +236,18 @@ def download_model(on_progress: Callable[[float], None]) -> bool:
     return True
 
 
-def _build_gliner_recognizer() -> GLiNERRecognizer:
-    """The GLiNER recognizer of English; its constructor loads the model.
+def _build_gliner_recognizers(languages: list[str]) -> list[GLiNERRecognizer]:
+    """One GLiNER recognizer per language. The first loads the model, the others share it.
+
+    The constructor of every recognizer loads the model itself (``EntityRecognizer.__init__`` calls
+    ``load()``), so the other languages are shallow copies of the first recognizer: apart from the
+    language all of their attributes are equal, and they share the loaded model.
 
     The model is read from the storage only, so that no request and no load waits for a download.
     ``download_model`` fetches what is missing from the Hub.
     """
-    return GLiNERRecognizer(
-        supported_language="en",
+    first = GLiNERRecognizer(
+        supported_language=languages[0],
         model_name=GLINER_MODEL,
         entity_mapping=GLINER_ENTITY_MAPPING,
         flat_ner=False,
@@ -203,29 +256,37 @@ def _build_gliner_recognizer() -> GLiNERRecognizer:
         cache_dir=model_cache_dir(),
         local_files_only=True,
     )
+    recognizers = [first]
+    for language in languages[1:]:
+        recognizer = copy.copy(first)
+        recognizer.supported_language = language
+        recognizers.append(recognizer)
+    return recognizers
 
 
-def _use_gliner(analyzer: AnalyzerEngine, recognizer: GLiNERRecognizer) -> None:
-    """Register the GLiNER recognizer and reduce the spaCy NER recognizer to NRP and DATE_TIME.
+def _use_gliner(analyzer: AnalyzerEngine, recognizers: list[GLiNERRecognizer]) -> None:
+    """Register the GLiNER recognizers and reduce the spaCy NER recognizers to NRP and DATE_TIME.
 
     The spaCy pipeline runs for every engine, so its spans of these two types come at no cost as a
     second source next to the labels of the model.
     """
     registry = analyzer.registry
     registry.remove_recognizer("SpacyRecognizer")
-    registry.add_recognizer(SpacyRecognizer(supported_language="en", supported_entities=list(GLINER_SPACY_ENTITIES)))
-    registry.add_recognizer(recognizer)
+    for language in analyzer.supported_languages:
+        registry.add_recognizer(SpacyRecognizer(supported_language=language, supported_entities=list(GLINER_SPACY_ENTITIES)))
+    for recognizer in recognizers:
+        registry.add_recognizer(recognizer)
 
 
-def _enable_gliner(analyzer: AnalyzerEngine) -> bool:
-    """Switch the analyzer to the GLiNER engine.
+def _enable_gliner(analyzer: AnalyzerEngine, languages: list[str]) -> bool:
+    """Switch the analyzer to the GLiNER engine: one recognizer per language, sharing one loaded model.
 
-    If loading fails (the model is missing or cannot be loaded), the spaCy recognizer is kept as the
+    If loading fails (the model is missing or cannot be loaded), the spaCy recognizers are kept as the
     fallback engine and the load is tried again later. Without the gliner package no attempt can succeed,
     so none is made.
     """
     try:
-        recognizer = _build_gliner_recognizer()
+        recognizers = _build_gliner_recognizers(languages)
     except Exception as error:
         LOGGER.warning(
             "The GLiNER model %s could not be loaded, using the spaCy detection engine",
@@ -236,20 +297,32 @@ def _enable_gliner(analyzer: AnalyzerEngine) -> bool:
         _schedule_gliner_retry(error, immediate=isinstance(error, FileNotFoundError))
         return False
 
-    _use_gliner(analyzer, recognizer)
+    _use_gliner(analyzer, recognizers)
     return True
 
 
 def _build_engines() -> tuple[AnalyzerEngine, AnonymizerEngine]:
-    """Create the analyzer and the anonymizer with Presidio's default recognizer set."""
+    """Create the analyzer and anonymizer with the recognizer set for every supported language."""
     global _ENGINE_STATE
-    nlp_engine = NlpEngineProvider().create_engine()
-    analyzer = AnalyzerEngine(nlp_engine=nlp_engine)
+    languages = _supported_languages()
+    nlp_engine = NlpEngineProvider(
+        nlp_configuration={
+            "nlp_engine_name": "spacy",
+            "models": [{"lang_code": language, "model_name": LANGUAGE_MODELS[language]} for language in languages],
+        }
+    ).create_engine()
+    analyzer = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=languages)
+    if "de" in languages:
+        for recognizer in GERMAN_RECOGNIZERS:
+            analyzer.registry.add_recognizer(recognizer(supported_language="de"))
+    # The spaCy engine keeps the recognizer configuration built above: the German recognizers
+    # stay active whenever the German spaCy model is installed, so it differs from the GLiNER
+    # engine only by the missing zero-shot model.
     engine = ENGINE_SPACY
-    if _requested_engine() == ENGINE_GLINER and _enable_gliner(analyzer):
+    if _requested_engine() == ENGINE_GLINER and _enable_gliner(analyzer, languages):
         engine = ENGINE_GLINER
         _ENGINE_STATE = (ENGINE_GLINER, None)
-    LOGGER.info("Detection engine: %s", engine)
+    LOGGER.info("Detection engine: %s (languages: %s)", engine, languages)
     return analyzer, AnonymizerEngine()
 
 
@@ -307,15 +380,18 @@ def _retry_gliner(fallback: tuple[AnalyzerEngine, AnonymizerEngine]) -> None:
     """
     global _NEXT_GLINER_ATTEMPT, _ENGINE_STATE, _GLINER_RETRY_RUNNING, _ENGINES
     fallback_analyzer, anonymizer_engine = fallback
+    languages = fallback_analyzer.supported_languages
     try:
         download_model(lambda percent: None)
-        recognizer = _build_gliner_recognizer()
+        recognizers = _build_gliner_recognizers(languages)
         # A new analyzer over the loaded spaCy models: a request that already holds the fallback
         # analyzer finishes with it, and no recognizer is removed from an analyzer in use.
-        kept = [r for r in fallback_analyzer.registry.recognizers if r.name != "SpacyRecognizer"]
-        registry = RecognizerRegistry(recognizers=[*kept, recognizer])
-        analyzer = AnalyzerEngine(nlp_engine=fallback_analyzer.nlp_engine, registry=registry)
-        _use_gliner(analyzer, recognizer)
+        registry = RecognizerRegistry(
+            recognizers=[r for r in fallback_analyzer.registry.recognizers if r.name != "SpacyRecognizer"],
+            supported_languages=languages,
+        )
+        analyzer = AnalyzerEngine(nlp_engine=fallback_analyzer.nlp_engine, registry=registry, supported_languages=languages)
+        _use_gliner(analyzer, recognizers)
     except Exception as error:
         LOGGER.warning(
             "The GLiNER model %s could not be loaded, using the spaCy detection engine",
@@ -338,6 +414,18 @@ def _retry_gliner(fallback: tuple[AnalyzerEngine, AnonymizerEngine]) -> None:
 def engine_state() -> tuple[str, str | None]:
     """The engine in use and, while GLiNER could not be loaded, the error of its first failed load."""
     return _ENGINE_STATE
+
+
+def _resolve_language(language: str, supported: list[str]) -> str:
+    """Fall back to English for languages without an installed model, so requests never fail."""
+    if language not in supported:
+        LOGGER.warning(
+            "Language %r is not supported (installed: %s), analyzing the text as English",
+            language,
+            supported,
+        )
+        return "en"
+    return language
 
 
 def _chunk_bounds(text: str, max_size: int) -> list[tuple[int, int]]:
@@ -364,6 +452,7 @@ def _analyze_chunks(
 
     Calls ``on_progress`` with the percentage of the text analyzed after each chunk.
     """
+    language = _resolve_language(language, analyzer.supported_languages)
     bounds = _chunk_bounds(text, CHUNK_SIZE)
     for i, (start, end) in enumerate(bounds, 1):
         results = analyzer.analyze(text=text[start:end], language=language)
@@ -375,7 +464,11 @@ def _analyze_chunks(
 def _analyze(
     analyzer: AnalyzerEngine, text: str, language: str, on_progress: ProgressCallback | None
 ) -> list[RecognizerResult]:
-    """Analyze ``text`` chunk by chunk, returning the results with their positions in the whole text."""
+    """Analyze ``text`` chunk by chunk, returning the results with their positions in the whole text.
+
+    The language is resolved against the analyzer's supported languages, so a request for an
+    unsupported language falls back to English instead of failing the task.
+    """
     results = []
     for start, _, chunk_results in _analyze_chunks(analyzer, text, language, on_progress):
         for result in chunk_results:
