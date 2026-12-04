@@ -34,6 +34,7 @@ from batch import (
 from config import (
     ADMIN_CONFIG_KEYS,
     DEFAULT_SCORE_THRESHOLD,
+    ENV_IGNORED_ENTITY_TYPES,
     ENV_SCORE_THRESHOLD,
     Settings,
     apply_admin_config,
@@ -415,9 +416,10 @@ def admin_settings_form() -> SettingsForm:
         description=(
             "Detection settings for every task and file action. A value saved here overrides"
             " the environment variable of the same name and applies to work started after the"
-            " save; an empty field keeps the environment value. The fields are empty until a value is saved:"
-            " the built-in default or the environment value is in force then, and greyed text in a"
-            " field is a placeholder, not a value."
+            " save; an empty field, or a value that holds nothing valid, keeps the environment"
+            " value, so a list the environment sets is removed by removing that variable. The"
+            " fields are empty until a value is saved: the built-in default or the environment"
+            " value is in force then, and greyed text in a field is a placeholder, not a value."
         ),
         fields=[
             SettingsField(
@@ -437,6 +439,17 @@ def admin_settings_form() -> SettingsForm:
                     " one."
                 ),
                 placeholder=str(DEFAULT_SCORE_THRESHOLD),
+            ),
+            SettingsField(
+                id=ENV_IGNORED_ENTITY_TYPES,
+                title="Ignored entity types",
+                type=SettingsFieldType.TEXT,
+                default="",
+                description=(
+                    "Comma-separated entity types that are never reported or redacted, for"
+                    " example URL,DATE_TIME. Default: none."
+                ),
+                placeholder="URL,DATE_TIME",
             ),
         ],
     )
