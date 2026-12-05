@@ -59,6 +59,12 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 				<display-name>Maximum file size</display-name>
 				<description>Optional. Skip redacting files larger than a certain size, in bytes. Default: 10485760 (10 MiB).</description>
 			</variable>
+			<variable>
+				<name>TEXT_ANONYMIZER_ENGINE</name>
+				<display-name>Detection engine</display-name>
+				<description>gliner (default) detects entities with the GLiNER model; its weights, about 1.2 GB, are downloaded while the app is installed or initialized. spacy detects them with the built-in spaCy models and downloads nothing.</description>
+				<default>gliner</default>
+			</variable>
 		</environment-variables>
 		<routes>
 			<route>

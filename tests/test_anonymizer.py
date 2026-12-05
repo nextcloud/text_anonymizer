@@ -203,6 +203,12 @@ def test_redact_text_across_chunks(analyzer, monkeypatch):
 class TestWithSpacyModel:
     TEXT = "My name is John Smith and my email address is john.smith@example.com."
 
+    @pytest.fixture(autouse=True)
+    def spacy_engine(self, monkeypatch):
+        """GLiNER is the default engine here: the spaCy model is asked for explicitly and built anew."""
+        monkeypatch.setenv(anonymizer.ENGINE_ENV_VAR, anonymizer.ENGINE_SPACY)
+        monkeypatch.setattr(anonymizer, "_ENGINES", None)
+
     def test_detect_pii(self):
         lines = anonymizer.detect_pii(self.TEXT).splitlines()
         assert "PERSON: John Smith" in lines

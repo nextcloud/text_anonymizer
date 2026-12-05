@@ -1,20 +1,89 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""PII detection and redaction using Presidio."""
+"""PII detection and redaction using Presidio.
 
+Entities are detected by the GLiNER model by default, with the spaCy NER recognizer kept as a
+fallback engine when GLiNER is disabled or fails to load.
+"""
+
+import json
+import logging
+import os
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator
-
+from pathlib import Path
 from presidio_analyzer import AnalyzerEngine, RecognizerResult
+from presidio_analyzer.nlp_engine import NlpEngineProvider
+from presidio_analyzer.predefined_recognizers import GLiNERRecognizer, SpacyRecognizer
+from presidio_analyzer.recognizer_registry import RecognizerRegistry
 from presidio_anonymizer import AnonymizerEngine
 from presidio_anonymizer.entities import OperatorConfig, OperatorResult
+from tqdm import tqdm
 
 ProgressCallback = Callable[[float], None]
 
+LOGGER = logging.getLogger(__name__)
+
+# Detection engine selection: ENGINE_GLINER (default) or ENGINE_SPACY.
+ENGINE_ENV_VAR = "TEXT_ANONYMIZER_ENGINE"
+# Whether an unknown value of the engine variable was reported in this process.
+_UNKNOWN_ENGINE_REPORTED = False
+ENGINE_GLINER = "gliner"
+ENGINE_SPACY = "spacy"
+
+# Zero-shot PII model, Apache-2.0, multilingual, runs on CPU. Its entity labels are mapped to
+# Presidio types; labels without a Presidio equivalent (e.g. "passport number") are omitted
+# because the country-specific regex recognizers with checksums cover those IDs more precisely.
+# The labels of NRP and DATE_TIME stand for two types that the spaCy NER delivers as well.
+GLINER_MODEL = "urchade/gliner_multi_pii-v1"
+GLINER_ENTITY_MAPPING = {
+    "person": "PERSON",
+    "name": "PERSON",
+    "organization": "ORGANIZATION",
+    "location": "LOCATION",
+    "address": "LOCATION",
+    "date of birth": "DATE_TIME",
+    "date": "DATE_TIME",
+    "time": "DATE_TIME",
+    "nationality": "NRP",
+    "religion": "NRP",
+    "political group": "NRP",
+    "phone number": "PHONE_NUMBER",
+    "mobile phone number": "PHONE_NUMBER",
+    "landline phone number": "PHONE_NUMBER",
+    "fax number": "PHONE_NUMBER",
+    "email": "EMAIL_ADDRESS",
+    "email address": "EMAIL_ADDRESS",
+    "iban": "IBAN_CODE",
+    "credit card number": "CREDIT_CARD",
+    "bank account number": "BANK_ACCOUNT",
+    "ip address": "IP_ADDRESS",
+    "username": "USERNAME",
+    "social media handle": "USERNAME",
+    "medication": "MEDICATION",
+    "medical condition": "MEDICAL_CONDITION",
+    "blood type": "BLOOD_TYPE",
+}
+
+# The types the spaCy NER keeps delivering next to the GLiNER model.
+GLINER_SPACY_ENTITIES = ("NRP", "DATE_TIME")
+# Seconds to wait before the GLiNER model is loaded again after a failed attempt; the last
+# value then repeats.
+GLINER_RETRY_DELAYS = (60, 300, 1800, 3600)
+
 _LOCK = threading.Lock()
+# Held for as long as a download of the model runs. It is always taken before ``_LOCK`` and never after it:
+# ``download_model`` takes no other lock.
+_DOWNLOAD_LOCK = threading.Lock()
 _ENGINES: tuple[AnalyzerEngine, AnonymizerEngine] | None = None
+# The engine in use and, while GLiNER is the requested engine but could not be loaded, the error.
+_ENGINE_STATE: tuple[str, str | None] = (ENGINE_SPACY, None)
+# When the GLiNER model is loaded again, and how many attempts have failed so far.
+_NEXT_GLINER_ATTEMPT: tuple[float, int] | None = None
+_GLINER_RETRY_RUNNING = False
 _KEEP_OPERATORS = {"DEFAULT": OperatorConfig("keep")}
 # Entity types that turn up in ordinary sentences without identifying anyone, so contains_pii does not count them.
 NON_IDENTIFYING_TYPES = frozenset({"DATE_TIME", "URL"})
@@ -22,13 +91,253 @@ NON_IDENTIFYING_TYPES = frozenset({"DATE_TIME", "URL"})
 CHUNK_SIZE = 10_000
 
 
+def _requested_engine() -> str:
+    """Read the detection engine choice from the environment, defaulting to GLiNER. An empty value is no choice."""
+    global _UNKNOWN_ENGINE_REPORTED
+    engine = os.environ.get(ENGINE_ENV_VAR, "").strip().lower()
+    if not engine:
+        return ENGINE_GLINER
+    if engine not in (ENGINE_GLINER, ENGINE_SPACY):
+        if not _UNKNOWN_ENGINE_REPORTED:
+            _UNKNOWN_ENGINE_REPORTED = True
+            LOGGER.warning("Unknown %s value %r, using the %s engine", ENGINE_ENV_VAR, engine, ENGINE_GLINER)
+        return ENGINE_GLINER
+    return engine
+
+
+def model_cache_dir() -> str | None:
+    """The persistent storage of the app, which survives updates, or None for huggingface_hub's cache.
+
+    AppAPI mounts the storage and passes its path in the environment; without it, for example in
+    a development setup, the model is cached where huggingface_hub puts it by default.
+    """
+    return os.environ.get("APP_PERSISTENT_STORAGE")
+
+
+def _tokenizer_name(model_dir: str) -> str:
+    """The repository of the tokenizer, which the configuration of the model names."""
+    config = Path(model_dir, "gliner_config.json")
+    return json.loads(config.read_text(encoding="utf-8"))["model_name"]
+
+
+def _hub_api() -> tuple[Callable, type]:
+    """huggingface_hub's ``snapshot_download`` and transformers' ``AutoTokenizer``.
+
+    Only the download needs the two packages, so they are imported here and not with the module: the spaCy
+    engine and its fallback start without them.
+    """
+    from huggingface_hub import snapshot_download  # pylint: disable=import-outside-toplevel
+    from transformers import AutoTokenizer  # pylint: disable=import-outside-toplevel
+
+    return snapshot_download, AutoTokenizer
+
+
+def _model_in_storage(cache_dir: str | None) -> bool:
+    """Whether the model and its tokenizer are complete in the storage; this asks the Hub nothing."""
+    snapshot_download, tokenizer_class = _hub_api()
+    try:
+        model_dir = snapshot_download(GLINER_MODEL, cache_dir=cache_dir, local_files_only=True)
+        tokenizer_class.from_pretrained(_tokenizer_name(model_dir), cache_dir=cache_dir, local_files_only=True)
+    except Exception:
+        return False
+    return True
+
+
+def download_model(on_progress: Callable[[float], None]) -> bool:
+    """Download the GLiNER model and its tokenizer into the persistent storage of the app.
+
+    Only what is missing is downloaded: a model that is complete in the storage is left alone and costs no
+    network. A later load of the model then needs none either. ``on_progress`` gets the percentage of the
+    model's bytes that are on disk, each percent once, so it never drops back. Nothing is downloaded when the
+    spaCy engine is selected.
+    """
+    if _requested_engine() != ENGINE_GLINER:
+        return False
+    snapshot_download, tokenizer_class = _hub_api()
+    # One download at a time: the init, the start of the app and a retry may ask for the model together.
+    with _DOWNLOAD_LOCK:
+        cache_dir = model_cache_dir()
+        if not _model_in_storage(cache_dir):
+            # A dry run tells the size of every file, which the bars cannot: their totals grow as files start.
+            files = snapshot_download(GLINER_MODEL, cache_dir=cache_dir, dry_run=True)
+            total = sum(file.file_size or 0 for file in files)
+            bytes_seen = 0
+            reported = -1
+
+            class DownloadProgress(tqdm):
+                """The bars huggingface_hub draws for the download; the two of them counted in bytes are read."""
+
+                def __init__(self, *args, **kwargs):
+                    self._counts_bytes = kwargs.get("unit") == "B"
+                    super().__init__(*args, **kwargs)
+
+                def display(self, msg=None, pos=None):
+                    super().display(msg, pos)
+                    nonlocal bytes_seen, reported
+                    if self._counts_bytes and total:
+                        bytes_seen = max(bytes_seen, self.n)
+                        percent = int(bytes_seen / total * 100)
+                        if percent > reported:
+                            reported = percent
+                            on_progress(percent)
+
+            model_dir = snapshot_download(GLINER_MODEL, cache_dir=cache_dir, tqdm_class=DownloadProgress)
+            # The tokenizer is a repository of its own, named in the model's configuration.
+            tokenizer_class.from_pretrained(_tokenizer_name(model_dir), cache_dir=cache_dir)
+    return True
+
+
+def _build_gliner_recognizer() -> GLiNERRecognizer:
+    """The GLiNER recognizer of English; its constructor loads the model.
+
+    The model is read from the storage only, so that no request and no load waits for a download.
+    ``download_model`` fetches what is missing from the Hub.
+    """
+    return GLiNERRecognizer(
+        supported_language="en",
+        model_name=GLINER_MODEL,
+        entity_mapping=GLINER_ENTITY_MAPPING,
+        flat_ner=False,
+        multi_label=True,
+        map_location="cpu",
+        cache_dir=model_cache_dir(),
+        local_files_only=True,
+    )
+
+
+def _use_gliner(analyzer: AnalyzerEngine, recognizer: GLiNERRecognizer) -> None:
+    """Register the GLiNER recognizer and reduce the spaCy NER recognizer to NRP and DATE_TIME.
+
+    The spaCy pipeline runs for every engine, so its spans of these two types come at no cost as a
+    second source next to the labels of the model.
+    """
+    registry = analyzer.registry
+    registry.remove_recognizer("SpacyRecognizer")
+    registry.add_recognizer(SpacyRecognizer(supported_language="en", supported_entities=list(GLINER_SPACY_ENTITIES)))
+    registry.add_recognizer(recognizer)
+
+
+def _enable_gliner(analyzer: AnalyzerEngine) -> bool:
+    """Switch the analyzer to the GLiNER engine.
+
+    If loading fails (the model is missing or cannot be loaded), the spaCy recognizer is kept as the
+    fallback engine and the load is tried again later. Without the gliner package no attempt can succeed,
+    so none is made.
+    """
+    try:
+        recognizer = _build_gliner_recognizer()
+    except Exception as error:
+        LOGGER.warning(
+            "The GLiNER model %s could not be loaded, using the spaCy detection engine",
+            GLINER_MODEL,
+            exc_info=True,
+        )
+        # This load read the storage only: a model that is not there is fetched at once.
+        _schedule_gliner_retry(error, immediate=isinstance(error, FileNotFoundError))
+        return False
+
+    _use_gliner(analyzer, recognizer)
+    return True
+
+
+def _build_engines() -> tuple[AnalyzerEngine, AnonymizerEngine]:
+    """Create the analyzer and the anonymizer with Presidio's default recognizer set."""
+    global _ENGINE_STATE
+    nlp_engine = NlpEngineProvider().create_engine()
+    analyzer = AnalyzerEngine(nlp_engine=nlp_engine)
+    engine = ENGINE_SPACY
+    if _requested_engine() == ENGINE_GLINER and _enable_gliner(analyzer):
+        engine = ENGINE_GLINER
+        _ENGINE_STATE = (ENGINE_GLINER, None)
+    LOGGER.info("Detection engine: %s", engine)
+    return analyzer, AnonymizerEngine()
+
+
+def _schedule_gliner_retry(error: Exception, immediate: bool = False) -> None:
+    """Remember a failed GLiNER load and when to try again. Called with ``_LOCK`` held.
+
+    With ``immediate``, the load that failed read the storage only and found no model: fetching it is the
+    first attempt, which is due at once. Every failed attempt then waits longer, whatever its error. The
+    class tells the two apart only on the storage-only load: huggingface_hub raises a FileNotFoundError
+    for a model that is not in the storage and for a Hub that cannot be reached alike.
+    """
+    global _NEXT_GLINER_ATTEMPT, _ENGINE_STATE
+    error_class = type(error).__name__
+    recorded = _ENGINE_STATE[1]
+    if recorded is None or recorded.split(":", 1)[0] != error_class:
+        _ENGINE_STATE = (ENGINE_SPACY, f"{error_class}: {error}")
+    if isinstance(error, ImportError):
+        # Without the gliner package no attempt can succeed.
+        _NEXT_GLINER_ATTEMPT = None
+        return
+    if immediate:
+        _NEXT_GLINER_ATTEMPT = (time.monotonic(), 0)
+        return
+    failures = 0 if _NEXT_GLINER_ATTEMPT is None else _NEXT_GLINER_ATTEMPT[1]
+    delay = GLINER_RETRY_DELAYS[min(failures, len(GLINER_RETRY_DELAYS) - 1)]
+    _NEXT_GLINER_ATTEMPT = (time.monotonic() + delay, failures + 1)
+    LOGGER.warning("The GLiNER model will be loaded again in %d s", delay)
+
+
 def _get_engines() -> tuple[AnalyzerEngine, AnonymizerEngine]:
-    """Create the Presidio engines on first use, as loading the spaCy model takes several seconds."""
+    """The Presidio engines, built on first use as loading the models takes several seconds."""
     global _ENGINES
     with _LOCK:
         if _ENGINES is None:
-            _ENGINES = (AnalyzerEngine(), AnonymizerEngine())
-        return _ENGINES
+            _ENGINES = _build_engines()
+        engines = _ENGINES
+        _start_gliner_retry()
+    return engines
+
+
+def _start_gliner_retry() -> None:
+    """Load the GLiNER model in the background if a failed load is due. Called with ``_LOCK`` held."""
+    global _GLINER_RETRY_RUNNING
+    if _NEXT_GLINER_ATTEMPT is None or _GLINER_RETRY_RUNNING or time.monotonic() < _NEXT_GLINER_ATTEMPT[0]:
+        return
+    _GLINER_RETRY_RUNNING = True
+    threading.Thread(target=_retry_gliner, args=(_ENGINES,), daemon=True).start()
+
+
+def _retry_gliner(fallback: tuple[AnalyzerEngine, AnonymizerEngine]) -> None:
+    """Load the GLiNER model while requests keep using the fallback, then replace it in one step.
+
+    ``download_model`` fetches the model under the download lock, as the init does: a retry that starts
+    while the init still downloads waits for it and then finds the model in the storage.
+    """
+    global _NEXT_GLINER_ATTEMPT, _ENGINE_STATE, _GLINER_RETRY_RUNNING, _ENGINES
+    fallback_analyzer, anonymizer_engine = fallback
+    try:
+        download_model(lambda percent: None)
+        recognizer = _build_gliner_recognizer()
+        # A new analyzer over the loaded spaCy models: a request that already holds the fallback
+        # analyzer finishes with it, and no recognizer is removed from an analyzer in use.
+        kept = [r for r in fallback_analyzer.registry.recognizers if r.name != "SpacyRecognizer"]
+        registry = RecognizerRegistry(recognizers=[*kept, recognizer])
+        analyzer = AnalyzerEngine(nlp_engine=fallback_analyzer.nlp_engine, registry=registry)
+        _use_gliner(analyzer, recognizer)
+    except Exception as error:
+        LOGGER.warning(
+            "The GLiNER model %s could not be loaded, using the spaCy detection engine",
+            GLINER_MODEL,
+            exc_info=True,
+        )
+        with _LOCK:
+            _schedule_gliner_retry(error)
+    else:
+        LOGGER.info("The GLiNER model %s is loaded, using the GLiNER detection engine", GLINER_MODEL)
+        with _LOCK:
+            _ENGINES = (analyzer, anonymizer_engine)
+            _NEXT_GLINER_ATTEMPT = None
+            _ENGINE_STATE = (ENGINE_GLINER, None)
+    finally:
+        with _LOCK:
+            _GLINER_RETRY_RUNNING = False
+
+
+def engine_state() -> tuple[str, str | None]:
+    """The engine in use and, while GLiNER could not be loaded, the error of its first failed load."""
+    return _ENGINE_STATE
 
 
 def _chunk_bounds(text: str, max_size: int) -> list[tuple[int, int]]:
