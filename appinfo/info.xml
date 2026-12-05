@@ -17,6 +17,7 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 - **Detect sensitive text**: a TaskProcessing task that lists each distinct PII entity found in a text.
 - **Redact sensitive text**: a TaskProcessing task that replaces each PII entity with a placeholder naming its type, e.g. `Call John at 555-123-4567` becomes `Call <PERSON> at <PHONE_NUMBER>`. Its reversible mode numbers the placeholders per type, e.g. `Call <PERSON_1> at <PHONE_NUMBER_1>`, and returns the mapping from each placeholder to its original value.
 - **Contains sensitive text**: a TaskProcessing task that answers only "true" or "false" to whether a text holds personal data. Dates and URLs do not count for it, as they turn up in ordinary sentences. A match inside a URL counts when Presidio scores it above the URL, so an e-mail address, an IBAN or a card number inside a link is found, while a phone number inside a link (0.40 against the link's 0.60) is not.
+- The three task types take an optional language, English (the default) or German.
 - **Redact text files**: a "Redact text" action in Files that saves a redacted copy next to the original text file, which is left unchanged.
 - **Pseudonymize text files**: a "Pseudonymize text" action in Files that does the same as the reversible mode of the redact task for a file: it saves a pseudonymized copy next to the original text file, with a JSON file holding the mapping from its placeholders to the original values.
 - **Redact all text files in a folder**: a "Redact all text files" action in Files that redacts every text file in the folder and its subfolders, saves a copy next to each original and reports the outcome in one notification. Beyond text files it takes structured text such as JSON, YAML, XML and shell scripts. Files larger than the size limit are skipped, by this action and by "Redact text".
@@ -25,7 +26,7 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 
 ### Limitations
 
-- English only.
+- Currently supports English and German only.
 - Detection is not perfect: some sensitive text may be missed and some harmless text may be redacted. Check the output before relying on it.
 - The detection task's output, the mapping that the reversible mode returns and the mapping file of a pseudonymized copy all hold the original values, so keep them as private as the original.
 - The Files actions only support UTF-8 encoded plain text files, not documents such as ODT, DOCX or PDF.

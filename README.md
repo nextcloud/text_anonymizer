@@ -13,8 +13,8 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
 
 ## Features
 
-- **Three TaskProcessing task types.** Other apps and users can call these through the Nextcloud TaskProcessing API,
-  for example from the Assistant:
+- **Three TaskProcessing task types**, each with an optional language (English, the default, or German). Other apps and
+  users can call these through the Nextcloud TaskProcessing API, for example from the Assistant:
   - **Detect sensitive text** (`text_anonymizer:detect_pii`) lists each distinct PII entity found in the input as a
     `TYPE: value` line, in order of first appearance. The output is empty if nothing was found.
   - **Redact sensitive text** (`text_anonymizer:redact_pii`) replaces each PII entity with a placeholder naming its
@@ -63,8 +63,8 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
 
 ## Limitations
 
-- **English only.** Texts in other languages are analyzed with the English model and recognizers, so many entities
-  will be missed.
+- **Currently supports English and German only.** Texts in other languages are analyzed with the English model and
+  recognizers, so many entities will be missed.
 - **The GLiNER engine downloads its model.** About 1.2 GB are fetched from the Hugging Face Hub while the app is
   initialized and kept in the app's persistent storage. If the Hub is unreachable, the spaCy engine is used instead
   and the download is tried again later, after a minute at first and at most once an hour;

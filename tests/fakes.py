@@ -16,6 +16,8 @@ import anonymizer
 class FakeAnalyzer:
     """Reports every match of the given ``(entity_type, pattern, score)`` rules, recording each analyzed text."""
 
+    supported_languages = ["en"]
+
     def __init__(self, *rules: tuple[str, str, float]):
         self.rules = rules
         self.calls: list[str] = []
