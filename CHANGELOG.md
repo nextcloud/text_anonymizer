@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - German language support for the three TaskProcessing task types through an optional language input: "Detect sensitive
   text", "Redact sensitive text" and "Contains sensitive text?" analyze a German text with the German model and its
   recognizers.
+- German language support for the "Redact text" and "Redact all text files" actions: the language of each file is
+  detected, and the identifiers of every supported language are redacted.
 
 ### Changed
 

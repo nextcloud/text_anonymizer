@@ -5,6 +5,7 @@
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 from presidio_analyzer import RecognizerResult
 from presidio_anonymizer import AnonymizerEngine
@@ -20,11 +21,13 @@ class RecordingAnalyzer:
     forwarded by the task handlers is observable without loading any model."""
 
     supported_languages = ["en", "de"]
+    # _analyze hands over the artifacts of each chunk, which this stand-in does not read.
+    nlp_engine = SimpleNamespace(process_text=lambda text, language: None)
 
     def __init__(self) -> None:
         self.languages: list[str] = []
 
-    def analyze(self, text: str, language: str) -> list[RecognizerResult]:
+    def analyze(self, text: str, language: str, nlp_artifacts=None) -> list[RecognizerResult]:
         self.languages.append(language)
         return []
 

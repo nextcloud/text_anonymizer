@@ -31,17 +31,20 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
   original file unchanged. A notification tells the user when the copy is ready or why it failed. Files are read and
   written as the user who started the action, so Nextcloud's usual file permissions apply. A redacted copy is never
   redacted again: when the original has changed since, a new copy is written next to the older one, which stays
-  until it is deleted.
+  until it is deleted. The language of the text decides which recognizers run; identifiers that only the other
+  supported language's recognizers know, such as a German passport number in an English letter, are redacted as
+  well.
 - **"Pseudonymize text" action in Files.** It does the same as the `reversible` mode of the redact task, for a file: it
   saves a pseudonymized copy next to the original, e.g. `notes (pseudonymized).txt`, together with the mapping from its
   placeholders to the original values in a JSON file beside it, `notes (pseudonymized).txt.mapping.json`. The mapping
   holds the original values, so keep it as private as the original and do not share it with the copy.
 - **"Redact all text files" action for folders.** Folders have an entry that redacts every text file in them, in
   their subfolders too, one file at a time. Each copy is saved next to its original, as the "Redact text" action
-  saves it, and a file that already has a copy of its current content is skipped. One notification sums up how many
-  files were redacted, failed and skipped; the server log names the failed and oversized files and the folders that
-  could not be read. Besides `text/*` files, the folder action takes structured text such as JSON, YAML, XML and
-  shell scripts. SVG images are left alone.
+  saves it, and a file that already has a copy of its current content is skipped. Every file is analyzed in the
+  language of its text, as the "Redact text" action does. One notification sums up how many files were redacted,
+  failed and skipped; the server log names the failed and oversized files and the folders that could not be read.
+  Besides `text/*` files, the folder action takes structured text such as JSON, YAML, XML and shell scripts. SVG
+  images are left alone.
 - **Files larger than 10 MiB are skipped**, by both redact actions, as redacting a file of that size takes minutes. The
   "Redact text" action says so in its notification. The limit is the environment variable
   `TEXT_ANONYMIZER_MAX_FILE_BYTES` of the app, in bytes; its default is `10485760`.

@@ -58,7 +58,7 @@ def test_process_task_reports_handler_output_unwrapped(monkeypatch) -> None:
 def test_process_task_reports_a_failing_handler(monkeypatch) -> None:
     analyzer = set_engines(monkeypatch)
 
-    def fail(text, language):
+    def fail(text, language, nlp_artifacts=None):
         raise RuntimeError("model failed")
 
     monkeypatch.setattr(analyzer, "analyze", fail)
