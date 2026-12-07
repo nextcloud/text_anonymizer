@@ -1,18 +1,27 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Test configuration: import the ExApp modules the same way the app runtime does."""
+"""Test configuration: nothing the app remembers of the settings survives from one test to the next.
 
-import sys
-from pathlib import Path
+The modules under test are on the import path through ``pythonpath`` in ``pyproject.toml``.
+"""
 
 import pytest
 
-LIB_DIR = Path(__file__).resolve().parents[1] / "ex_app" / "lib"
-if str(LIB_DIR) not in sys.path:
-    sys.path.insert(0, str(LIB_DIR))
+import batch
+import config
+import main
 
-import batch  # noqa: E402
+
+@pytest.fixture(autouse=True)
+def nothing_remembered():
+    """Forget the environment settings and the parsed admin values before each test.
+
+    A test that sets an environment variable or saves an admin value leaves nothing for the next one, whatever the
+    order of the run; ``_env_settings`` and the caches of ``config`` are kept for the life of the process otherwise.
+    """
+    main._env_settings.cache_clear()
+    config.forget_cached()
 
 
 @pytest.fixture(autouse=True)

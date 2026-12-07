@@ -5,12 +5,14 @@
 
 import asyncio
 import logging
+import threading
 from types import SimpleNamespace
 
 import pytest
 from presidio_analyzer import RecognizerResult
 
 import anonymizer
+import config
 import main
 from config import (
     ADMIN_CONFIG_KEYS,
@@ -21,12 +23,9 @@ from config import (
 
 @pytest.fixture(autouse=True)
 def environment(monkeypatch):
-    """A clean environment layer per test: no TEXT_ANONYMIZER_* variable and nothing remembered from another test."""
+    """A clean environment layer per test: no TEXT_ANONYMIZER_* variable."""
     for key in ADMIN_CONFIG_KEYS:
         monkeypatch.delenv(key, raising=False)
-    main._env_settings.cache_clear()
-    yield
-    main._env_settings.cache_clear()
 
 
 def make_nc(values=None, error=None):
@@ -126,3 +125,45 @@ def test_the_task_and_the_file_action_share_one_layering(resolve, monkeypatch):
     monkeypatch.setattr(main, "_resolve_settings", lambda records: seen.append([r.value for r in records]) or layer(records))
     assert resolve(make_nc({ENV_SCORE_THRESHOLD: "0.3"})) == Settings(score_threshold=0.3)
     assert seen == [["0.3"]]
+
+
+def test_a_blank_admin_value_keeps_the_environment_value_without_a_warning(monkeypatch, caplog):
+    """Blank is not set: the environment value stays for all three settings and nothing is logged."""
+    monkeypatch.setenv(ENV_SCORE_THRESHOLD, "0.7")
+    expected = Settings(score_threshold=0.7)
+    nc = make_nc({ENV_SCORE_THRESHOLD: "   "})
+    with caplog.at_level(logging.WARNING, logger="text_anonymizer.config"):
+        assert resolve_task(nc) == expected
+        assert resolve_action(nc) == expected
+    assert caplog.text == ""
+
+
+def test_the_settings_of_a_task_are_layered_off_the_event_loop(monkeypatch):
+    """Compiling and trying a new admin pattern can take time, and the engine holds the GIL while it matches.
+
+    So the layering of a task runs in a worker thread, not on the event loop that answers heartbeats and Files
+    actions; a Files action runs in a thread of its own already.
+    """
+    threads = []
+    layer = main._resolve_settings
+    monkeypatch.setattr(
+        main, "_resolve_settings", lambda records: (threads.append(threading.current_thread().name), layer(records))[1]
+    )
+    nc = make_nc({ENV_SCORE_THRESHOLD: "0.3"})
+    assert resolve_task(nc) == Settings(score_threshold=0.3)
+    assert len(threads) == 1 and threads[0] != threading.main_thread().name
+    assert resolve_action(nc) == Settings(score_threshold=0.3)
+    assert len(threads) == 2 and threads[1] == threading.main_thread().name
+
+
+def test_the_caches_start_empty_whatever_ran_before():
+    """The fixture of conftest.py forgets the environment settings and the parsed patterns before every test.
+
+    A test that sets an environment variable or saves an admin value in one test leaves nothing for the next one.
+    """
+    assert main._env_settings.cache_info().currsize == 0
+    caches = (
+        config._admin_threshold,
+    )
+    for cached in caches:
+        assert cached.cache_info().currsize == 0, cached.__name__
