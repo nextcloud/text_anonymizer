@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import main
 import pytest
-from config import ENV_SCORE_THRESHOLD
+from config import ADMIN_CONFIG_KEYS, ENV_SCORE_THRESHOLD, Settings
 from fakes import make_async_nc
 from nc_py_api import NextcloudException
 from nc_py_api.files import ActionFileInfo
@@ -247,7 +247,7 @@ def test_pseudonymize_file_non_utf8(monkeypatch):
 def test_redact_file_uploads_redacted_copy(monkeypatch):
     redactions = []
 
-    def redact_text(text, language, foreign_identifiers):
+    def redact_text(text, language, foreign_identifiers, settings):
         redactions.append((language, foreign_identifiers))
         return text.replace("John", "<PERSON>")
 
@@ -270,6 +270,27 @@ def test_redact_file_uploads_redacted_copy(monkeypatch):
     # The Files action has no language input: the text decides its language, and the identifiers of every
     # supported language are redacted.
     assert redactions == [(None, True)]
+
+
+def test_redact_file_hands_the_settings_over_when_nothing_is_set(monkeypatch):
+    """With nothing set anywhere the action makes the same call as with settings: what the built-in defaults
+    mean is decided in the pipeline, not once more in the action."""
+    for key in ADMIN_CONFIG_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    main._env_settings.cache_clear()
+    redact_text = MagicMock(return_value="Hi")
+    monkeypatch.setattr(main, "redact_text", redact_text)
+    nc = make_nc()
+    node = nc.files.by_id.return_value
+    node.is_dir = False
+    node.name = "notes.txt"
+    node.user_path = "/notes.txt"
+    node.info.size = 2
+    nc.files.download.return_value = b"Hi"
+
+    main.redact_file(nc, make_file_info())
+
+    redact_text.assert_called_once_with("Hi", language=None, foreign_identifiers=True, settings=Settings())
 
 
 @pytest.mark.parametrize("is_dir", [None, True])
@@ -316,7 +337,7 @@ def test_redact_file_unexpected_error():
 def in_both_together(step):
     """Wrap the analysis ``step`` so that two runs are inside it together: each waits for the other, for up to 5 s."""
     barrier = threading.Barrier(2, timeout=5)
-    return lambda text, **kwargs: (barrier.wait(), step(text, **kwargs))[1]
+    return lambda *args, **kwargs: (barrier.wait(), step(*args, **kwargs))[1]
 
 
 def hold_first_upload(nc: FolderNc) -> tuple[threading.Event, threading.Event]:

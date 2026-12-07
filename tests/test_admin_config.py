@@ -28,6 +28,7 @@ from config import (
     apply_admin_config,
     filter_results,
 )
+from nc_py_api.ex_app.ui.settings import SettingsFieldType
 
 #: One value per knob per precedence level; the admin value beats env, env beats default.
 ENV_LEVEL = {
@@ -134,8 +135,6 @@ def test_admin_form_fields_are_the_appconfig_keys_with_builtin_defaults() -> Non
 
 
 def test_admin_form_threshold_field_is_a_number() -> None:
-    from nc_py_api.ex_app.ui.settings import SettingsFieldType
-
     threshold_field = next(f for f in _form().fields if f.id == ENV_SCORE_THRESHOLD)
     assert threshold_field.type == SettingsFieldType.NUMBER
 

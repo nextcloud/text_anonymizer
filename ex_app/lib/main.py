@@ -448,33 +448,36 @@ def _env_settings() -> Settings:
     return Settings.from_env()
 
 
-def _default_or_none(settings: Settings) -> Settings | None:
-    """None when the resolution equals the built-in defaults, so the detection pipeline runs
-    unfiltered instead of applying a no-op filter pass."""
-    return None if settings == Settings() else settings
+def _resolve_settings(records: Iterable[Any]) -> Settings:
+    """Detection settings in force: the environment values with the admin-saved appconfig ``records``
+    (what ``appconfig_ex.get_values`` returns) layered on top; the built-in defaults when nothing
+    is set, which the pipeline leaves the detections alone for."""
+    return apply_admin_config(_env_settings(), {record.key: record.value for record in records})
 
 
-async def _resolve_task_settings(nc: AsyncNextcloudApp) -> Settings | None:
-    """Detection settings for one task: environment values with admin-saved appconfig
-    layered on top; a failed server read keeps the environment values."""
-    settings = _env_settings()
+def _environment_settings(error: Exception) -> Settings:
+    """The environment values alone, for when the admin-saved appconfig could not be read."""
+    LOGGER.warning("Admin detection settings could not be read, environment values stay in force: %s", error)
+    return _env_settings()
+
+
+async def _resolve_task_settings(nc: AsyncNextcloudApp) -> Settings:
+    """Detection settings for one task; a failed server read keeps the environment values."""
     try:
         records = await nc.appconfig_ex.get_values(list(ADMIN_CONFIG_KEYS))
-        settings = apply_admin_config(settings, {record.key: record.value for record in records})
     except Exception as e:
-        LOGGER.warning("Admin detection settings could not be read, environment values stay in force: %s", e)
-    return _default_or_none(settings)
+        return _environment_settings(e)
+    return _resolve_settings(records)
 
 
-def _resolve_action_settings(nc: NextcloudApp) -> Settings | None:
-    """Detection settings for a Files action, resolved through ``nc`` like the task settings."""
-    settings = _env_settings()
+def _resolve_action_settings(nc: NextcloudApp) -> Settings:
+    """Detection settings for a Files action, through the synchronous client; a failed server read keeps the
+    environment values."""
     try:
         records = nc.appconfig_ex.get_values(list(ADMIN_CONFIG_KEYS))
-        settings = apply_admin_config(settings, {record.key: record.value for record in records})
     except Exception as e:
-        LOGGER.warning("Admin detection settings could not be read, environment values stay in force: %s", e)
-    return _default_or_none(settings)
+        return _environment_settings(e)
+    return _resolve_settings(records)
 
 
 # Set by `enabled_handler`, which runs in a worker thread.
@@ -686,8 +689,6 @@ def redact_in_its_language(text: str, settings: Settings | None = None) -> str:
 
     The identifiers of every supported language are redacted wherever the language of the text found nothing.
     """
-    if settings is None:
-        return redact_text(text, language=None, foreign_identifiers=True)
     return redact_text(text, language=None, foreign_identifiers=True, settings=settings)
 
 
@@ -703,8 +704,9 @@ def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
             nc.notifications.create(f"{node.name} is already a redacted copy")
             return
         try:
-            settings = _resolve_action_settings(nc)
-            copy_path = redact_file_copy(nc, node, functools.partial(redact_in_its_language, settings=settings))
+            copy_path = redact_file_copy(
+                nc, node, functools.partial(redact_in_its_language, settings=_resolve_action_settings(nc))
+            )
         except OversizeFileError as e:
             notify(nc, f"Could not redact {node.name}", f"The file is {e.reason} and was skipped.")
             return
@@ -774,11 +776,10 @@ def redact_folder_action(nc: NextcloudApp, dir_info: ActionFileInfo) -> None:
             return
         # A Files action has no task ID, so task progress cannot be reported through TaskProcessing;
         # each file is reported through the progress callback instead.
-        settings = _resolve_action_settings(nc)
         report = redact_folder(
             nc,
             node,
-            redact=functools.partial(redact_in_its_language, settings=settings),
+            redact=functools.partial(redact_in_its_language, settings=_resolve_action_settings(nc)),
             on_progress=_log_batch_progress,
         )
         notify_batch_summary(nc, report)
