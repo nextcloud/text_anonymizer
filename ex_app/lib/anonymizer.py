@@ -39,6 +39,7 @@ from presidio_analyzer.predefined_recognizers import (
 from presidio_analyzer.recognizer_registry import RecognizerRegistry
 from presidio_anonymizer import AnonymizerEngine
 from presidio_anonymizer.entities import OperatorConfig, OperatorResult
+from py3langid.langid import MODEL_FILE, LanguageIdentifier
 from spacy.util import is_package
 from tqdm import tqdm
 
@@ -137,6 +138,9 @@ _ENGINE_STATE: tuple[str, str | None] = (ENGINE_SPACY, None)
 # When the GLiNER model is loaded again, and how many attempts have failed so far.
 _NEXT_GLINER_ATTEMPT: tuple[float, int] | None = None
 _GLINER_RETRY_RUNNING = False
+# The language detector is loaded once, under a lock of its own.
+_IDENTIFIER_LOCK = threading.Lock()
+_IDENTIFIER: LanguageIdentifier | None = None
 _KEEP_OPERATORS = {"DEFAULT": OperatorConfig("keep")}
 # Entity types that turn up in ordinary sentences without identifying anyone, so contains_pii does not count them.
 NON_IDENTIFYING_TYPES = frozenset({"DATE_TIME", "URL"})
@@ -477,31 +481,73 @@ def _chunk_bounds(text: str, max_size: int) -> list[tuple[int, int]]:
 
 
 def _analyze_chunks(
-    analyzer: AnalyzerEngine, text: str, language: str, on_progress: ProgressCallback | None
+    analyzer: AnalyzerEngine,
+    text: str,
+    language: str,
+    on_progress: ProgressCallback | None,
+    foreign_identifiers: bool = False,
 ) -> Iterator[tuple[int, int, list[RecognizerResult]]]:
     """Yield ``(start, end, results)`` for each chunk ``text[start:end]``, the results positioned in the chunk.
 
     Calls ``on_progress`` with the percentage of the text analyzed after each chunk.
     """
     language = _resolve_language(language, analyzer.supported_languages)
+    own_entities = set(analyzer.get_supported_entities(language)) if foreign_identifiers else set()
+    foreign = (
+        {
+            other: [entity for entity in analyzer.get_supported_entities(other) if entity not in own_entities]
+            for other in analyzer.supported_languages
+            if other != language
+        }
+        if foreign_identifiers
+        else {}
+    )
     bounds = _chunk_bounds(text, CHUNK_SIZE)
     for i, (start, end) in enumerate(bounds, 1):
         results = analyzer.analyze(text=text[start:end], language=language)
+        for other, entities in foreign.items():
+            if entities:
+                results += [
+                    result
+                    for result in analyzer.analyze(text=text[start:end], language=other, entities=entities)
+                    if all(result.score > found.score for found in results if result.intersects(found))
+                ]
         if on_progress:
             on_progress(i / len(bounds) * 100)
         yield start, end, results
 
 
+def detect_language(text: str, supported: list[str]) -> str | None:
+    """The language of ``text`` if it is one of ``supported``, else None.
+
+    A file has no language input, so its text decides which recognizers analyze it. The detector
+    knows 139 languages: a text in a language the app does not support gets None like a text
+    without words, and is analyzed as English.
+    """
+    global _IDENTIFIER
+    with _IDENTIFIER_LOCK:
+        if _IDENTIFIER is None:
+            _IDENTIFIER = LanguageIdentifier.from_model_file(MODEL_FILE, norm_probs=True)
+        language = _IDENTIFIER.rank(text)[0][0]
+    return language if language in supported else None
+
+
 def _analyze(
-    analyzer: AnalyzerEngine, text: str, language: str, on_progress: ProgressCallback | None
+    analyzer: AnalyzerEngine,
+    text: str,
+    language: str,
+    on_progress: ProgressCallback | None,
+    foreign_identifiers: bool = False,
 ) -> list[RecognizerResult]:
     """Analyze ``text`` chunk by chunk, returning the results with their positions in the whole text.
 
     The language is resolved against the analyzer's supported languages, so a request for an
-    unsupported language falls back to English instead of failing the task.
+    unsupported language falls back to English instead of failing the task. With
+    ``foreign_identifiers``, every other supported language adds the identifiers that only its
+    recognizers know, except over a span that the text's own language found at least as confidently.
     """
     results = []
-    for start, _, chunk_results in _analyze_chunks(analyzer, text, language, on_progress):
+    for start, _, chunk_results in _analyze_chunks(analyzer, text, language, on_progress, foreign_identifiers):
         for result in chunk_results:
             result.start += start
             result.end += start
@@ -612,8 +658,17 @@ def pseudonymize_text(
     return pseudonymized, {placeholder: value for (_, value), placeholder in placeholders.items()}
 
 
-def redact_text(text: str, language: str = "en", on_progress: ProgressCallback | None = None) -> str:
-    """Replace every PII entity in ``text`` with a placeholder naming its type, e.g. ``<PERSON>``."""
+def redact_text(
+    text: str, language: str | None = "en", on_progress: ProgressCallback | None = None, foreign_identifiers: bool = False
+) -> str:
+    """Replace every PII entity in ``text`` with a placeholder naming its type, e.g. ``<PERSON>``.
+
+    ``language=None`` takes the language of the text itself, for a text that comes without one.
+    With ``foreign_identifiers``, the identifiers of the other supported languages are replaced
+    as well.
+    """
     analyzer, anonymizer = _get_engines()
-    results = _analyze(analyzer, text, language, on_progress)
+    if language is None:
+        language = detect_language(text, analyzer.supported_languages) or "en"
+    results = _analyze(analyzer, text, language, on_progress, foreign_identifiers)
     return anonymizer.anonymize(text=text, analyzer_results=results).text
