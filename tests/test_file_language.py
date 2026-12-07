@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import anonymizer
 import main
 import pytest
+from config import Settings
 from nc_py_api import NextcloudException
 from presidio_analyzer import EntityRecognizer, Pattern, PatternRecognizer, RecognizerResult
 from presidio_anonymizer import AnonymizerEngine
@@ -279,7 +280,7 @@ def test_files_action_lets_the_text_decide_the_language(monkeypatch):
 
     main.redact_file(nc, SimpleNamespace(fileId=7, name="letter.txt"))
 
-    assert calls == [{"language": None, "foreign_identifiers": True}]
+    assert calls == [{"language": None, "foreign_identifiers": True, "settings": Settings()}]
     assert uploaded == [("/letter (redacted).txt", "redacted")]
 
 
