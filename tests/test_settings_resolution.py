@@ -1,0 +1,87 @@
+# SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+"""How a task and a file action get their detection settings: the environment layer, the admin values on top."""
+
+import asyncio
+import logging
+from types import SimpleNamespace
+
+import pytest
+
+import main
+from config import (
+    ADMIN_CONFIG_KEYS,
+    ENV_SCORE_THRESHOLD,
+    Settings,
+)
+
+
+@pytest.fixture(autouse=True)
+def environment(monkeypatch):
+    """A clean environment layer per test: no TEXT_ANONYMIZER_* variable and nothing remembered from another test."""
+    for key in ADMIN_CONFIG_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    main._env_settings.cache_clear()
+    yield
+    main._env_settings.cache_clear()
+
+
+def make_nc(values=None, error=None):
+    """A Nextcloud client whose ``appconfig_ex.get_values`` answers ``values`` ({key: value}) or raises ``error``.
+
+    The sync and the async variants share one counter of the calls, so a test can tell whether the server was
+    asked.
+    """
+    calls = []
+    values = dict(values or {})
+
+    def answer():
+        calls.append(1)
+        if error is not None:
+            raise error
+        return [SimpleNamespace(key=key, value=value) for key, value in values.items()]
+
+    async def answer_async():
+        return answer()
+
+    async_appconfig = SimpleNamespace(get_values=lambda keys: answer_async())
+    return SimpleNamespace(
+        calls=calls,
+        appconfig_ex=SimpleNamespace(get_values=lambda keys: answer()),
+        async_appconfig_ex=async_appconfig,
+    )
+
+
+def resolve_task(nc):
+    return asyncio.run(main._resolve_task_settings(SimpleNamespace(appconfig_ex=nc.async_appconfig_ex)))
+
+
+def resolve_action(nc):
+    return main._resolve_action_settings(SimpleNamespace(appconfig_ex=nc.appconfig_ex))
+
+
+def test_an_invalid_threshold_in_the_environment_keeps_the_other_environment_settings(monkeypatch):
+    monkeypatch.setenv(ENV_SCORE_THRESHOLD, "0,5")
+    assert resolve_task(make_nc()) is None
+    assert resolve_action(make_nc()) is None
+
+
+def test_a_warning_about_the_environment_is_logged_once_not_on_every_task(monkeypatch, caplog):
+    monkeypatch.setenv(ENV_SCORE_THRESHOLD, "0,5")
+    calls = []
+    real_from_env = Settings.from_env.__func__
+
+    def counting_from_env(cls, env=None):
+        calls.append(1)
+        return real_from_env(cls, env)
+
+    monkeypatch.setattr(Settings, "from_env", classmethod(counting_from_env))
+    with caplog.at_level(logging.WARNING, logger="text_anonymizer.config"):
+        nc = make_nc()
+        for _ in range(3):
+            resolve_task(nc)
+            resolve_action(nc)
+    assert len(calls) == 1
+    assert caplog.text.count(ENV_SCORE_THRESHOLD) == 1
+    assert len(nc.calls) == 6  # the admin values are still read for every task and every file action
