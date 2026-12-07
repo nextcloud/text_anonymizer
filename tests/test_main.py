@@ -277,7 +277,6 @@ def test_redact_file_hands_the_settings_over_when_nothing_is_set(monkeypatch):
     mean is decided in the pipeline, not once more in the action."""
     for key in ADMIN_CONFIG_KEYS:
         monkeypatch.delenv(key, raising=False)
-    main._env_settings.cache_clear()
     redact_text = MagicMock(return_value="Hi")
     monkeypatch.setattr(main, "redact_text", redact_text)
     nc = make_nc()

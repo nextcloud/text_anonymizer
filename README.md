@@ -65,8 +65,8 @@ setting has an environment-variable fallback with the same name: a value saved b
 overrides the environment variable, and the environment variable overrides the built-in default.
 
 - `TEXT_ANONYMIZER_SCORE_THRESHOLD` — minimum confidence score (0.0 to 1.0) for an entity to be reported or
-  redacted. Until this or the admin setting is set, entities are reported regardless of confidence; 0.5 is the
-  value suggested in the form.
+  redacted. Until this or the admin setting is set, entities are reported regardless of confidence; the admin
+  form shows 0.5 as a placeholder, a suggestion to start from.
 
 ## Screenshots
 

@@ -28,6 +28,7 @@ from config import (
     apply_admin_config,
     filter_results,
 )
+from nc_py_api import NextcloudException
 from nc_py_api.ex_app.ui.settings import SettingsFieldType
 
 #: One value per knob per precedence level; the admin value beats env, env beats default.
@@ -68,10 +69,12 @@ def test_no_score_threshold_until_the_threshold_itself_is_set() -> None:
 
 
 def test_unset_or_empty_admin_key_keeps_the_env_value() -> None:
-    base = Settings.from_env({ENV_SCORE_THRESHOLD: "0.7"})
-    assert apply_admin_config(base, {}).score_threshold == 0.7
-    assert apply_admin_config(base, {ENV_SCORE_THRESHOLD: ""}).score_threshold == 0.7
-    assert apply_admin_config(base, {ENV_SCORE_THRESHOLD: "   "}).score_threshold == 0.7
+    base = Settings.from_env(
+        {ENV_SCORE_THRESHOLD: "0.7"}
+    )
+    for empty in ("", "   "):
+        values = {ENV_SCORE_THRESHOLD: empty}
+        assert apply_admin_config(base, values) == base
 
 
 @pytest.mark.parametrize("bad", ["0,5", "abc", "1.5", "-0.1", "nan", "inf"])
@@ -131,7 +134,22 @@ def test_admin_form_fields_are_the_appconfig_keys_with_builtin_defaults() -> Non
     assert form.section_type == "admin"
     assert form.section_id == "declarative_settings"
     assert [f.id for f in form.fields] == list(ADMIN_CONFIG_KEYS)
-    assert [f.default for f in form.fields] == [DEFAULT_SCORE_THRESHOLD]
+    assert [f.default for f in form.fields] == [""]
+
+
+def test_admin_form_shows_the_threshold_as_a_placeholder_and_not_as_a_value() -> None:
+    """Nothing is saved and the input shows no value: 0.5 is the placeholder.
+
+    The help text says that no threshold is in force until one is saved here or set in the
+    environment.
+    """
+    threshold_field = next(f for f in _form().fields if f.id == ENV_SCORE_THRESHOLD)
+    assert threshold_field.placeholder == "0.5" == str(DEFAULT_SCORE_THRESHOLD)
+    assert "placeholder" in threshold_field.description
+    assert "pre-filled" not in threshold_field.description
+    assert (
+        "No threshold is in force until a value is saved here or set in the environment" in threshold_field.description
+    )
 
 
 def test_admin_form_threshold_field_is_a_number() -> None:
@@ -148,46 +166,78 @@ def test_admin_form_id_survives_the_settings_ui_prefix_strip() -> None:
     assert "text_anonymizer_" not in _form().id
 
 
+class _FakeSettingsUI:
+    """The settings UI of Nextcloud as the ExApp sees it: it records the forms, and can fail on registering one."""
+
+    def __init__(self, fails_with: Exception | None = None) -> None:
+        self.forms: list[object] = []
+        self.unregistered: list[str] = []
+        self.fails_with = fails_with
+
+    def register_form(self, form) -> None:
+        if self.fails_with is not None:
+            raise self.fails_with
+        self.forms.append(form)
+
+    def unregister_form(self, form_id: str, not_fail: bool = True) -> None:
+        self.unregistered.append(form_id)
+
+
+def _ex_app_ui(settings: _FakeSettingsUI) -> tuple[SimpleNamespace, list[str]]:
+    """A Nextcloud client whose task processing, Files menu and log record what the ExApp does with them."""
+    calls: list[str] = []
+
+    def record(name: str):
+        return lambda *args, **kwargs: calls.append(name)
+
+    nc = SimpleNamespace(
+        providers=SimpleNamespace(
+            task_processing=SimpleNamespace(register=record("task type"), unregister=record("no task type"))
+        ),
+        ui=SimpleNamespace(
+            files_dropdown_menu=SimpleNamespace(
+                register_ex=record("Files action"), unregister=record("no Files action")
+            ),
+            settings=settings,
+        ),
+        log=lambda level, message: calls.append(f"log: {message}"),
+    )
+    return nc, calls
+
+
 def test_enabled_handler_registers_the_admin_form() -> None:
-    from main import ADMIN_SETTINGS_FORM_ID, APP_ENABLED, enabled_handler
-
-    class _FakeTaskProcessing:
-        def __init__(self) -> None:
-            self.unregistered: list[str] = []
-
-        def register(self, provider, task_type) -> None:
-            pass
-
-        def unregister(self, provider_id: str) -> None:
-            self.unregistered.append(provider_id)
-
-    class _FakeFilesMenu:
-        def register_ex(self, *args, **kwargs) -> None:
-            pass
-
-        def unregister(self, name: str) -> None:
-            pass
-
-    class _FakeSettingsUI:
-        def __init__(self) -> None:
-            self.forms: list[object] = []
-
-        def register_form(self, form) -> None:
-            self.forms.append(form)
+    from main import ADMIN_SETTINGS_FORM_ID, APP_ENABLED, FILES_ACTIONS, enabled_handler
 
     settings_ui = _FakeSettingsUI()
-    nc = SimpleNamespace(
-        providers=SimpleNamespace(task_processing=_FakeTaskProcessing()),
-        ui=SimpleNamespace(
-            files_dropdown_menu=_FakeFilesMenu(),
-            settings=settings_ui,
-        ),
-    )
+    nc, calls = _ex_app_ui(settings_ui)
     try:
         assert enabled_handler(True, nc) == ""
         assert [form.id for form in settings_ui.forms] == [ADMIN_SETTINGS_FORM_ID]
         assert enabled_handler(False, nc) == ""
-        assert len(settings_ui.forms) == 1  # disablement keeps the form registered
+        assert settings_ui.unregistered == [ADMIN_SETTINGS_FORM_ID]
+        after_registrations = 3 + len(FILES_ACTIONS)
+        assert calls[after_registrations:] == ["no task type"] * 3 + ["no Files action"] * len(FILES_ACTIONS)
+    finally:
+        APP_ENABLED.clear()
+
+
+def test_a_failing_settings_form_costs_the_form_and_not_the_tasks() -> None:
+    """The tasks run whatever the settings form does.
+
+    The flag that lets the task loop ask for work is set once the task providers are registered, and the form is
+    registered after it: a form call that fails is logged and not returned, since Nextcloud disables an ExApp whose
+    enabled handler answers with an error, whatever the flag says.
+    """
+    from main import APP_ENABLED, FILES_ACTIONS, enabled_handler
+
+    settings_ui = _FakeSettingsUI(fails_with=NextcloudException(503, "OCS temporarily unavailable"))
+    nc, calls = _ex_app_ui(settings_ui)
+    try:
+        assert enabled_handler(True, nc) == ""
+        assert APP_ENABLED.is_set()
+        assert calls[:3] == ["task type", "task type", "task type"]
+        assert calls[3:-1] == ["Files action"] * len(FILES_ACTIONS)
+        assert calls[-1].startswith("log: Failed to register the settings form")
     finally:
         APP_ENABLED.clear()
 
@@ -207,6 +257,13 @@ def test_task_handlers_pass_the_settings_on(monkeypatch, task_type: str, functio
     detect.assert_called_once_with("Alice met Bob.", language="en", on_progress=None, settings=settings)
 
 
+def test_an_invalid_admin_value_is_logged_once_per_value_and_key(caplog) -> None:
+    """Every task layers the admin values again; an invalid value is warned about once, not on every task."""
+    invalid = {ENV_SCORE_THRESHOLD: "0,5"}
+    with caplog.at_level(logging.WARNING, logger="text_anonymizer.config"):
+        for _ in range(4):
+            assert apply_admin_config(Settings(), invalid) == Settings()
+    assert caplog.text.count("Ignoring invalid admin value for TEXT_ANONYMIZER_SCORE_THRESHOLD: '0,5'") == 1
 def test_info_xml_declares_the_environment_fallbacks() -> None:
     """AppAPI only passes declared variable names into the container.
 
