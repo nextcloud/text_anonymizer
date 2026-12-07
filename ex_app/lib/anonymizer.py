@@ -17,6 +17,8 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+
+from config import Settings, filter_results
 from presidio_analyzer import AnalyzerEngine, PatternRecognizer, RecognizerResult
 from presidio_analyzer.nlp_engine import NlpArtifacts, NlpEngineProvider
 from presidio_analyzer.predefined_recognizers import (
@@ -631,14 +633,28 @@ def _drop_outscored_urls(results: list[RecognizerResult]) -> list[RecognizerResu
     ]
 
 
-def detect_pii(text: str, language: str = "en", on_progress: ProgressCallback | None = None) -> str:
+def _apply_settings(
+    results: list[RecognizerResult], text: str, settings: Settings | None
+) -> list[RecognizerResult]:
+    """Filter raw analyzer results by ``settings``; ``None`` or the built-in defaults leave
+    the results untouched, so an unconfigured deployment runs the same unfiltered analysis
+    with or without the settings layer."""
+    if settings is None or settings == Settings():
+        return results
+    return filter_results(results, text, settings)
+
+
+def detect_pii(
+    text: str, language: str = "en", on_progress: ProgressCallback | None = None, settings: Settings | None = None
+) -> str:
     """List each distinct PII entity in ``text`` as a ``TYPE: value`` line, in order of first appearance.
 
     Overlapping entities are resolved the same way as in :func:`redact_text`, so the list matches what would be
     redacted. Returns an empty string if no PII was found.
     """
     analyzer, anonymizer = _get_engines()
-    items = _resolve_overlaps(anonymizer, text, _analyze(analyzer, text, language, on_progress))
+    results = _apply_settings(_analyze(analyzer, text, language, on_progress), text, settings)
+    items = _resolve_overlaps(anonymizer, text, results)
     entities = dict.fromkeys((item.entity_type, item.text) for item in sorted(items, key=lambda item: item.start))
     return "\n".join(f"{entity_type}: {value}" for entity_type, value in entities)
 
@@ -708,7 +724,11 @@ def pseudonymize_text(
 
 
 def redact_text(
-    text: str, language: str | None = "en", on_progress: ProgressCallback | None = None, foreign_identifiers: bool = False
+    text: str,
+    language: str | None = "en",
+    on_progress: ProgressCallback | None = None,
+    foreign_identifiers: bool = False,
+    settings: Settings | None = None,
 ) -> str:
     """Replace every PII entity in ``text`` with a placeholder naming its type, e.g. ``<PERSON>``.
 
@@ -719,5 +739,5 @@ def redact_text(
     analyzer, anonymizer = _get_engines()
     if language is None:
         language = detect_language(text, analyzer.supported_languages) or "en"
-    results = _analyze(analyzer, text, language, on_progress, foreign_identifiers)
+    results = _apply_settings(_analyze(analyzer, text, language, on_progress, foreign_identifiers), text, settings)
     return anonymizer.anonymize(text=text, analyzer_results=results).text
