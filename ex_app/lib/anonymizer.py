@@ -17,8 +17,8 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from presidio_analyzer import AnalyzerEngine, RecognizerResult
-from presidio_analyzer.nlp_engine import NlpEngineProvider
+from presidio_analyzer import AnalyzerEngine, PatternRecognizer, RecognizerResult
+from presidio_analyzer.nlp_engine import NlpArtifacts, NlpEngineProvider
 from presidio_analyzer.predefined_recognizers import (
     CreditCardRecognizer,
     DeBsnrRecognizer,
@@ -498,28 +498,13 @@ def _analyze_chunks(
     Calls ``on_progress`` with the percentage of the text analyzed after each chunk.
     """
     language = _resolve_language(language, analyzer.supported_languages)
-    own_entities = set(analyzer.get_supported_entities(language)) if foreign_identifiers else set()
-    foreign = (
-        {
-            other: [entity for entity in analyzer.get_supported_entities(other) if entity not in own_entities]
-            for other in analyzer.supported_languages
-            if other != language
-        }
-        if foreign_identifiers
-        else {}
-    )
+    foreign = _foreign_passes(analyzer, language) if foreign_identifiers else {}
     bounds = _chunk_bounds(text, CHUNK_SIZE)
     for i, (start, end) in enumerate(bounds, 1):
-        results = analyzer.analyze(text=text[start:end], language=language)
-        for other, entities in foreign.items():
-            if entities:
-                results += [
-                    result
-                    for result in analyzer.analyze(
-                        text=text[start:end], language=other, entities=entities, score_threshold=FOREIGN_MIN_SCORE
-                    )
-                    if all(result.score > found.score for found in results if result.intersects(found))
-                ]
+        chunk = text[start:end]
+        artifacts = analyzer.nlp_engine.process_text(chunk, language)
+        results = analyzer.analyze(text=chunk, language=language, nlp_artifacts=artifacts)
+        results = _add_foreign_results(analyzer, chunk, artifacts, foreign, results)
         if on_progress:
             on_progress(i / len(bounds) * 100)
         yield start, end, results
@@ -540,6 +525,60 @@ def detect_language(text: str, supported: list[str]) -> str | None:
     return language if language in supported else None
 
 
+def _patterns_only(analyzer: AnalyzerEngine, language: str, entities: list[str]) -> bool:
+    """Whether every recognizer ``language`` has for ``entities`` is a pattern recognizer.
+
+    Patterns read nothing from the NLP model, so they can run on the artifacts of another language.
+    """
+    recognizers = analyzer.registry.get_recognizers(language=language, entities=entities)
+    return all(type(recognizer).analyze is PatternRecognizer.analyze for recognizer in recognizers)
+
+
+def _foreign_passes(analyzer: AnalyzerEngine, language: str) -> dict[str, tuple[list[str], bool]]:
+    """Per other supported language, the entities only its recognizers know and whether patterns find them.
+
+    The entities are those the text's language does not serve. The flag says whether every recognizer the
+    language has for them is a pattern, which needs no model of its own.
+    """
+    own_entities = set(analyzer.get_supported_entities(language))
+    passes = {}
+    for other in analyzer.supported_languages:
+        entities = [entity for entity in analyzer.get_supported_entities(other) if entity not in own_entities]
+        if other != language and entities:
+            passes[other] = (entities, _patterns_only(analyzer, other, entities))
+    return passes
+
+
+def _add_foreign_results(
+    analyzer: AnalyzerEngine,
+    chunk: str,
+    artifacts: NlpArtifacts,
+    foreign: dict[str, tuple[list[str], bool]],
+    found: list[RecognizerResult],
+) -> list[RecognizerResult]:
+    """Add the identifiers of the other languages over what the text's language found.
+
+    A result of another language is kept unless the text's language found an intersecting span at least as
+    confidently.
+    """
+    results = list(found)
+    for other, (entities, patterns_only) in foreign.items():
+        # A recognizer that needs a model gets no artifacts here, and Presidio runs the model of its own
+        # language.
+        results += [
+            result
+            for result in analyzer.analyze(
+                text=chunk,
+                language=other,
+                entities=entities,
+                score_threshold=FOREIGN_MIN_SCORE,
+                nlp_artifacts=artifacts if patterns_only else None,
+            )
+            if all(result.score > own.score for own in results if result.intersects(own))
+        ]
+    return results
+
+
 def _analyze(
     analyzer: AnalyzerEngine,
     text: str,
@@ -553,7 +592,8 @@ def _analyze(
     unsupported language falls back to English instead of failing the task. With
     ``foreign_identifiers``, every other supported language adds the identifiers that only its
     recognizers know, from ``FOREIGN_MIN_SCORE`` on, except over a span that the text's own language
-    found at least as confidently.
+    found at least as confidently. They are patterns, which run on the artifacts of the text's
+    language, so no model of another language runs.
     """
     results = []
     for start, _, chunk_results in _analyze_chunks(analyzer, text, language, on_progress, foreign_identifiers):

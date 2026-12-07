@@ -4,6 +4,7 @@
 """Stand-ins shared by the test modules: an analyzer that loads no spaCy model, and a Nextcloud app."""
 
 import re
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -17,12 +18,14 @@ class FakeAnalyzer:
     """Reports every match of the given ``(entity_type, pattern, score)`` rules, recording each analyzed text."""
 
     supported_languages = ["en"]
+    # _analyze_chunks hands over the artifacts of each chunk, which this stand-in does not read.
+    nlp_engine = SimpleNamespace(process_text=lambda text, language: None)
 
     def __init__(self, *rules: tuple[str, str, float]):
         self.rules = rules
         self.calls: list[str] = []
 
-    def analyze(self, text: str, language: str) -> list[RecognizerResult]:
+    def analyze(self, text: str, language: str, nlp_artifacts=None) -> list[RecognizerResult]:
         assert language == "en"
         self.calls.append(text)
         return [
