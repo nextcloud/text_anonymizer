@@ -60,10 +60,7 @@ def test_defaults_apply_without_env_or_admin() -> None:
 
 
 def test_no_score_threshold_until_the_threshold_itself_is_set() -> None:
-    """Only a threshold saved by the admin or set in the environment filters by score.
-
-    Saving an unrelated knob must not silently start dropping low-score detections.
-    """
+    """Only a threshold saved by the admin or set in the environment filters by score."""
     assert Settings.from_env({}).score_threshold is None
     assert Settings.from_env({ENV_SCORE_THRESHOLD: "0.7"}).score_threshold == 0.7
 
@@ -78,8 +75,8 @@ def test_unset_or_empty_admin_key_keeps_the_env_value() -> None:
 
 
 @pytest.mark.parametrize("bad", ["0,5", "abc", "1.5", "-0.1", "nan", "inf"])
-def test_invalid_env_threshold_fails_soft_and_keeps_the_other_settings(caplog, bad: str) -> None:
-    """One bad value in the environment hides none of the others: the threshold stays unset and filters nothing."""
+def test_invalid_env_threshold_fails_soft(caplog, bad: str) -> None:
+    """A bad threshold in the environment stays unset and filters nothing."""
     env = {ENV_SCORE_THRESHOLD: bad}
     with caplog.at_level(logging.WARNING, logger="text_anonymizer.config"):
         settings = Settings.from_env(env)
@@ -106,15 +103,15 @@ def test_filter_results_applies_the_confidence_threshold() -> None:
         _result("PHONE_NUMBER", 10, 22, 0.40),
         _result("URL", 30, 48, 0.50),
     ]
-    kept = filter_results(results, "some text", Settings(score_threshold=0.5))
+    kept = filter_results(results, Settings(score_threshold=0.5))
     assert [r.entity_type for r in kept] == ["PERSON", "URL"]
     # the boundary itself is kept: "minimum score" semantics, like Presidio's score_threshold
-    assert filter_results(results, "some text", Settings(score_threshold=0.85))[0].score == 0.85
+    assert filter_results(results, Settings(score_threshold=0.85))[0].score == 0.85
 
 
 def test_filter_results_preserves_order_and_input() -> None:
     results = [_result("PERSON", 0, 4, 0.9), _result("URL", 5, 9, 0.2)]
-    kept = filter_results(results, "text", Settings(score_threshold=0.5))
+    kept = filter_results(results, Settings(score_threshold=0.5))
     assert kept == [results[0]]
     assert len(results) == 2  # the input list is not mutated
 

@@ -64,9 +64,8 @@ def _parse_layered_threshold(raw: str, owner: str) -> float | None:
 class Settings:
     """Resolved detection knobs; see the module docstring for the precedence order.
 
-    ``score_threshold`` is ``None`` until the threshold itself is set through the
-    environment or by the administrator: other knobs being active must not silently
-    start dropping low-score detections.
+    ``score_threshold`` is ``None`` until it is set through the environment or by the
+    administrator: by default no detection is dropped for its score.
     """
 
     score_threshold: float | None = None
@@ -75,10 +74,9 @@ class Settings:
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         """Build settings from ``env`` (defaults to the process environment).
 
-        Each setting is read on its own and an invalid one falls back to its default with a
-        warning naming the variable, like the admin layering: a bad value in the environment
-        never hides the other settings. An invalid threshold leaves the threshold unset, so
-        it filters nothing instead of silently dropping detections.
+        An invalid threshold falls back to its default with a warning naming the variable, like
+        the admin layering: the threshold stays unset, so it filters nothing instead of silently
+        dropping detections.
         """
         env = os.environ if env is None else env
         raw = env.get(ENV_SCORE_THRESHOLD)
@@ -103,8 +101,7 @@ def _admin_threshold(raw: str) -> float | None:
 
 def forget_cached() -> None:
     """Forget the admin values parsed so far: the next use parses them anew."""
-    for cached in (_admin_threshold,):
-        cached.cache_clear()
+    _admin_threshold.cache_clear()
 
 
 def apply_admin_config(base: Settings, values: Mapping[str, str]) -> Settings:
@@ -122,8 +119,7 @@ def apply_admin_config(base: Settings, values: Mapping[str, str]) -> Settings:
     return replace(base, **overrides) if overrides else base
 
 
-# pylint: disable=unused-argument
-def filter_results(results: list[RecognizerResult], text: str, settings: Settings) -> list[RecognizerResult]:
+def filter_results(results: list[RecognizerResult], settings: Settings) -> list[RecognizerResult]:
     """Drop results the settings suppress, keeping order.
 
     A score threshold drops low-scoring results only when the threshold itself is set (see
@@ -135,4 +131,3 @@ def filter_results(results: list[RecognizerResult], text: str, settings: Setting
             continue
         kept.append(result)
     return kept
-    # pylint: enable=unused-argument

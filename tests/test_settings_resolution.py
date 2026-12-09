@@ -62,7 +62,7 @@ def resolve_action(nc):
     return main._resolve_action_settings(SimpleNamespace(appconfig_ex=nc.appconfig_ex))
 
 
-def test_an_invalid_threshold_in_the_environment_keeps_the_other_environment_settings(monkeypatch):
+def test_an_invalid_threshold_in_the_environment_stays_unset(monkeypatch):
     monkeypatch.setenv(ENV_SCORE_THRESHOLD, "0,5")
     for resolved in (resolve_task(make_nc()), resolve_action(make_nc())):
         assert resolved.score_threshold is None
@@ -112,9 +112,8 @@ def test_nothing_set_anywhere_resolves_to_the_built_in_defaults_which_filter_not
     """The resolvers say what is in force and nothing more: the built-in defaults are what nothing set comes to,
     and the pipeline alone decides that they leave the detections untouched."""
     assert resolve(make_nc()) == Settings()
-    text = "Anna Meyer works in Berlin."
     results = [RecognizerResult("PERSON", 0, 10, 0.85), RecognizerResult("LOCATION", 20, 26, 0.85)]
-    assert anonymizer._apply_settings(results, text, resolve(make_nc())) == results
+    assert anonymizer._apply_settings(results, resolve(make_nc())) == results
 
 
 @pytest.mark.parametrize("resolve", [resolve_task, resolve_action], ids=["task", "action"])
@@ -128,7 +127,7 @@ def test_the_task_and_the_file_action_share_one_layering(resolve, monkeypatch):
 
 
 def test_a_blank_admin_value_keeps_the_environment_value_without_a_warning(monkeypatch, caplog):
-    """Blank is not set: the environment value stays for all three settings and nothing is logged."""
+    """Blank is not set: the environment value stays and nothing is logged."""
     monkeypatch.setenv(ENV_SCORE_THRESHOLD, "0.7")
     expected = Settings(score_threshold=0.7)
     nc = make_nc({ENV_SCORE_THRESHOLD: "   "})
@@ -139,10 +138,9 @@ def test_a_blank_admin_value_keeps_the_environment_value_without_a_warning(monke
 
 
 def test_the_settings_of_a_task_are_layered_off_the_event_loop(monkeypatch):
-    """Compiling and trying a new admin pattern can take time, and the engine holds the GIL while it matches.
+    """The layering of a task runs in a worker thread, off the event loop that answers heartbeats and actions.
 
-    So the layering of a task runs in a worker thread, not on the event loop that answers heartbeats and Files
-    actions; a Files action runs in a thread of its own already.
+    A Files action runs in a thread of its own already.
     """
     threads = []
     layer = main._resolve_settings
@@ -157,13 +155,9 @@ def test_the_settings_of_a_task_are_layered_off_the_event_loop(monkeypatch):
 
 
 def test_the_caches_start_empty_whatever_ran_before():
-    """The fixture of conftest.py forgets the environment settings and the parsed patterns before every test.
+    """The fixture of conftest.py forgets the environment settings and the parsed admin values before every test.
 
     A test that sets an environment variable or saves an admin value in one test leaves nothing for the next one.
     """
     assert main._env_settings.cache_info().currsize == 0
-    caches = (
-        config._admin_threshold,
-    )
-    for cached in caches:
-        assert cached.cache_info().currsize == 0, cached.__name__
+    assert config._admin_threshold.cache_info().currsize == 0
