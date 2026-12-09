@@ -63,7 +63,9 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
 
 Detection is configured by administrators under Administration settings (ExApps Settings). Each
 setting has an environment-variable fallback with the same name: a value saved by an administrator
-overrides the environment variable, and the environment variable overrides the built-in default.
+overrides the environment variable, and the environment variable overrides the built-in default. An
+empty or invalid value saved by an administrator keeps the environment value, so a list that the
+environment sets is removed by removing the variable.
 
 - `TEXT_ANONYMIZER_SCORE_THRESHOLD` — minimum confidence score (0.0 to 1.0) for an entity to be reported or
   redacted. Until this or the admin setting is set, entities are reported regardless of confidence; the admin
