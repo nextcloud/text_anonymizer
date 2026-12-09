@@ -287,7 +287,31 @@ def wait_until(condition, timeout=10.0):
         time.sleep(0.01)
 
 
-def test_failed_gliner_load_is_retried_without_blocking_requests(monkeypatch):
+def test_a_due_retry_starts_no_thread_unless_the_test_asks_for_it(monkeypatch):
+    """The conftest keeps the background retry from every test but those that ask for ``background_retry``.
+
+    Its download would outlive the test and write its progress bars into what the tests after it capture.
+    """
+    started = []
+
+    class ThreadSpy:
+        """A thread that starts nothing and notes that it was asked to."""
+
+        def __init__(self, target, **kwargs):
+            self.target = target
+
+        def start(self):
+            started.append(self.target)
+
+    monkeypatch.setattr(threading, "Thread", ThreadSpy)
+    anonymizer._NEXT_GLINER_ATTEMPT = (0.0, 0)
+
+    anonymizer._start_gliner_retry()
+
+    assert started == []
+
+
+def test_failed_gliner_load_is_retried_without_blocking_requests(background_retry, monkeypatch):
     """After a failed load the spaCy engine answers at once, and the model is loaded again later."""
     fake_models(monkeypatch, german_model=True)
     release = threading.Event()
@@ -314,7 +338,7 @@ def test_failed_gliner_load_is_retried_without_blocking_requests(monkeypatch):
     assert anonymizer.engine_state() == (anonymizer.ENGINE_GLINER, None)
 
 
-def test_gliner_retry_waits_for_the_cooldown(monkeypatch):
+def test_gliner_retry_waits_for_the_cooldown(background_retry, monkeypatch):
     """A failed load is not retried on every request: the next attempt waits for the delay."""
     fake_models(monkeypatch)
     attempts = flaky_gliner(monkeypatch)
@@ -326,7 +350,7 @@ def test_gliner_retry_waits_for_the_cooldown(monkeypatch):
     assert anonymizer._NEXT_GLINER_ATTEMPT is not None
 
 
-def test_missing_gliner_package_is_not_retried(monkeypatch):
+def test_missing_gliner_package_is_not_retried(background_retry, monkeypatch):
     """Without the gliner package no attempt can succeed, so none is made."""
     fake_models(monkeypatch)
     attempts = flaky_gliner(monkeypatch, permanent_error=ImportError("GLiNER is not installed"))
@@ -367,7 +391,7 @@ def test_failing_retry_backs_off_and_keeps_the_first_error(monkeypatch):
     assert anonymizer.engine_state() == (anonymizer.ENGINE_SPACY, "OSError: first failure")
 
 
-def test_a_failed_download_backs_off_and_no_request_restarts_it(monkeypatch):
+def test_a_failed_download_backs_off_and_no_request_restarts_it(background_retry, monkeypatch):
     """A download that fails waits longer each time, and a request during the wait starts no new one.
 
     huggingface_hub raises LocalEntryNotFoundError, a FileNotFoundError, both when the model is not in the
@@ -448,7 +472,7 @@ class HubDownloads:
         raise ConnectionError("the Hub dropped the connection")
 
 
-def test_the_retry_downloads_under_the_lock_of_the_init(monkeypatch, tmp_path):
+def test_the_retry_downloads_under_the_lock_of_the_init(background_retry, monkeypatch, tmp_path):
     """The retry and the init share one download: nothing is fetched while the init downloads.
 
     The init runs ``download_model``, which holds the download lock; the retry fetches through the same
@@ -514,7 +538,7 @@ def test_gliner_model_is_loaded_from_the_persistent_storage(monkeypatch, storage
     assert loads[0]["local_files_only"] is True
 
 
-def test_missing_model_is_fetched_in_the_background_at_once(monkeypatch):
+def test_missing_model_is_fetched_in_the_background_at_once(background_retry, monkeypatch):
     """A model that is not in the storage never holds a request up.
 
     The load on the request path reads the storage only and fails there. The background retry then
@@ -734,14 +758,14 @@ def test_german_pack_registered_when_model_installed(monkeypatch):
 
 def test_german_pack_absent_when_model_missing(monkeypatch, caplog):
     """Without the German spaCy model, no German pipeline is built and a warning is logged."""
-    analyzer, _ = build_engines(monkeypatch)
+    analyzer, _ = build_engines(monkeypatch, gliner=make_fake_gliner({}))
     assert all(recognizer.supported_language != "de" for recognizer in analyzer.registry.recognizers)
     assert "analyzed with the English pipeline" in caplog.text
 
 
 def test_nlp_configuration_covers_installed_languages(monkeypatch):
     """The NLP engine gets one model entry per supported language."""
-    build_engines(monkeypatch, german_model=True)
+    build_engines(monkeypatch, german_model=True, gliner=make_fake_gliner({}))
     models = FakeNlpEngineProvider.last_configuration["models"]
     assert models == [
         {"lang_code": "en", "model_name": anonymizer.LANGUAGE_MODELS["en"]},
@@ -755,7 +779,7 @@ def test_nlp_configuration_keeps_presidio_default_ner_settings(monkeypatch):
     Without them the labels Presidio ignores for their false positives (ORGANIZATION, CARDINAL, MONEY, ...)
     come through, FAC is no longer a LOCATION, and each unmapped label logs a warning.
     """
-    build_engines(monkeypatch, german_model=True)
+    build_engines(monkeypatch, german_model=True, gliner=make_fake_gliner({}))
     ner = FakeNlpEngineProvider.last_configuration["ner_model_configuration"]
     defaults = NlpEngineProvider().nlp_configuration["ner_model_configuration"]
 

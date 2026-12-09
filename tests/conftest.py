@@ -3,14 +3,38 @@
 
 """Test configuration: nothing the app remembers of the settings survives from one test to the next.
 
+A failed load of the GLiNER model starts its background retry only in the tests that ask for it.
 The modules under test are on the import path through ``pythonpath`` in ``pyproject.toml``.
 """
 
 import pytest
 
+import anonymizer
 import batch
 import config
 import main
+
+
+@pytest.fixture
+def background_retry():
+    """Let the test start the background retry of a failed GLiNER load, as the app does.
+
+    For the tests that are about the retry itself: its download is theirs to fake.
+    """
+
+
+@pytest.fixture(autouse=True)
+def no_background_retry(monkeypatch, request):
+    """Keep a failed load of the GLiNER model from starting its background retry.
+
+    The retry is a thread that downloads the model with progress bars on stderr and lives longer than the test
+    whose load failed. On a machine without the model, the bars land in what the tests after it capture, and the
+    download holds the download lock of the app as long as it runs. A test that is about the retry asks for
+    ``background_retry``.
+    """
+    if "background_retry" in request.fixturenames:
+        return
+    monkeypatch.setattr(anonymizer, "_start_gliner_retry", lambda: None)
 
 
 @pytest.fixture(autouse=True)
