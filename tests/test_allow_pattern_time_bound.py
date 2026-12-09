@@ -60,25 +60,30 @@ class Around:
 
 
 class Ticks:
-    """A thread that notes the time about a thousand times a second.
+    """A thread that wakes about a thousand times a second while ``hold_during`` runs a call.
 
-    Its longest pause is the longest the interpreter was held by the thread that ran next to it.
+    Each pause between two wakings is counted in the processor time of the thread that runs the call, so
+    the longest is the longest the interpreter was held by that thread, and a busy machine that keeps the
+    thread waiting for a processor does not lengthen it.
     """
 
     def __init__(self):
         self.stop = threading.Event()
         self.pauses = []
+        self.clock = None
         self.thread = threading.Thread(target=self.run, daemon=True)
 
     def run(self):
-        last = time.perf_counter()
+        last = time.clock_gettime(self.clock)
         while not self.stop.is_set():
             time.sleep(0.001)
-            now = time.perf_counter()
+            now = time.clock_gettime(self.clock)
             self.pauses.append(now - last)
             last = now
 
     def hold_during(self, call):
+        """Run ``call`` and return its result and the longest pause, in seconds of processor time."""
+        self.clock = time.pthread_getcpuclockid(threading.get_ident())
         self.thread.start()
         try:
             time.sleep(0.05)
@@ -399,7 +404,8 @@ def test_a_pattern_that_is_slow_in_one_search_holds_nothing_longer_than_the_cap(
 
     Not the event loop that answers a heartbeat or a file action. With the budget for its limit the
     slow search holds everything for as long as it needs, the better part of a second; limited to
-    the cap it is stopped, the pattern is dropped with a warning, and the hold stays near the cap.
+    the cap it is stopped, the pattern is dropped with a warning, and the hold stays near the cap. The
+    hold is counted in the processor time of the searching thread, the unit the cap is enforced in.
     """
     text = _text_of_words(2800)
     results = [_result(match.start(), match.end()) for match in re.finditer("Anna Meyer|Berlin", text)]
