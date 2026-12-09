@@ -66,7 +66,9 @@ overrides the environment variable, and the environment variable overrides the b
 
 - `TEXT_ANONYMIZER_SCORE_THRESHOLD` — minimum confidence score (0.0 to 1.0) for an entity to be reported or
   redacted. Until this or the admin setting is set, entities are reported regardless of confidence; the admin
-  form shows 0.5 as a placeholder, a suggestion to start from.
+  form shows 0.5 as a placeholder, a suggestion to start from. The threshold applies to every task and Files
+  action. In the reversible mode an entity below it stays in the text and out of the mapping. **Contains sensitive
+  text?** answers `true` only for an entity at or above it.
 
 ## Screenshots
 
