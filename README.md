@@ -86,6 +86,9 @@ environment sets is removed by removing the variable.
   made-up names, card numbers, IBANs, phone numbers, IP addresses or digit runs of six or more digits planted in the
   app's sample text (as `[^\n]{8,}`, `\w{4,}` or `\d{6,}` do), or that takes too long on a text is ignored with a
   warning in the ExApp log. A pattern names what is to be kept, not a whole kind of personal data. Default: none.
+  In the reversible mode an allow-listed entity stays in the text and out of the mapping, and **Contains sensitive
+  text?** does not count it. That task matches the patterns in each chunk of 10,000 characters on its own, so a
+  match across a chunk boundary keeps nothing there.
 
 Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see Presidio's
 [list of supported entities](https://presidio.dataprivacystack.org/supported_entities/)).

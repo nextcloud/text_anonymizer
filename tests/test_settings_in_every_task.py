@@ -154,3 +154,29 @@ def test_the_pseudonymize_action_leaves_an_ignored_entity_type_in_the_file_and_o
         ("/notes (pseudonymized).txt", "Alice wrote from <EMAIL_ADDRESS_1>."),
         ("/notes (pseudonymized).txt.mapping.json", json.dumps({"<EMAIL_ADDRESS_1>": "alice@example.com"}, indent=2)),
     ]
+
+
+ALLOW_ACME = Settings(allow_patterns=("Acme Corp",))
+
+
+def test_contains_pii_does_not_count_an_allow_listed_entity_in_any_chunk(monkeypatch):
+    """The allow-list matches the text of the chunk, where the positions of the chunk's results point."""
+    monkeypatch.setattr(anonymizer, "CHUNK_SIZE", 50)
+    lines = [f"Line {i} of an ordinary text.\n" for i in range(4)]
+    lines[1] = "Acme Corp sent the parcel on time.\n"
+    text = "".join(lines)
+    set_engines(monkeypatch, ("PERSON", "Acme Corp", 0.9))
+    assert anonymizer.contains_pii(text) is True
+    assert anonymizer.contains_pii(text, settings=ALLOW_ACME) is False
+    lines[3] = "Jane Doe signed for it.\n"
+    set_engines(monkeypatch, ("PERSON", "Acme Corp|Jane Doe", 0.9))
+    assert anonymizer.contains_pii("".join(lines), settings=ALLOW_ACME) is True
+
+
+def test_the_reversible_mode_leaves_an_allow_listed_entity_in_the_text_and_out_of_the_mapping(monkeypatch):
+    set_engines(monkeypatch, ("PERSON", "Acme Corp|Jane Doe", 0.9))
+    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"](
+        {"input": "Acme Corp hired Jane Doe.", "mode": "reversible"}, settings=ALLOW_ACME
+    )
+    assert output["output"] == "Acme Corp hired <PERSON_1>."
+    assert json.loads(output["mapping"]) == {"<PERSON_1>": "Jane Doe"}
