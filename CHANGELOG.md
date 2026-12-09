@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A detection confidence threshold, set by administrators under Administration settings (ExApps Settings) or through
   the `TEXT_ANONYMIZER_SCORE_THRESHOLD` environment variable. Every task and Files action leaves out the entities
   scored below it. No threshold is in force until one is set.
+- Ignored entity types, set by administrators under Administration settings (ExApps Settings) or through the
+  `TEXT_ANONYMIZER_IGNORED_ENTITY_TYPES` environment variable, e.g. `URL,DATE_TIME`. Every task and Files action
+  leaves out the entities of these types. None are ignored until a list is set.
 
 ### Changed
 

@@ -75,7 +75,7 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 			<variable>
 				<name>TEXT_ANONYMIZER_IGNORED_ENTITY_TYPES</name>
 				<display-name>Ignored entity types</display-name>
-				<description>Optional. Environment fallback for the admin setting of the same name (Administration settings, ExApps Settings). Comma-separated entity types that are never reported or redacted, for example URL,DATE_TIME. Default: empty.</description>
+				<description>Optional. Environment fallback for the admin setting of the same name (Administration settings, ExApps Settings). Comma-separated entity types that are never reported or redacted, for example URL,DATE_TIME. Default: none.</description>
 			</variable>
 		</environment-variables>
 		<routes>
