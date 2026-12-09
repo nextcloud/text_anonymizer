@@ -17,6 +17,8 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+
+from config import Settings, filter_results
 from presidio_analyzer import AnalyzerEngine, PatternRecognizer, RecognizerResult
 from presidio_analyzer.nlp_engine import NlpArtifacts, NlpEngineProvider
 from presidio_analyzer.predefined_recognizers import (
@@ -631,31 +633,47 @@ def _drop_outscored_urls(results: list[RecognizerResult]) -> list[RecognizerResu
     ]
 
 
-def detect_pii(text: str, language: str = "en", on_progress: ProgressCallback | None = None) -> str:
+def _apply_settings(results: list[RecognizerResult], settings: Settings | None) -> list[RecognizerResult]:
+    """Filter raw analyzer results by ``settings``; ``None`` or the built-in defaults leave
+    the results untouched, so an unconfigured deployment runs the same unfiltered analysis
+    with or without the settings layer."""
+    if settings is None or settings == Settings():
+        return results
+    return filter_results(results, settings)
+
+
+def detect_pii(
+    text: str, language: str = "en", on_progress: ProgressCallback | None = None, settings: Settings | None = None
+) -> str:
     """List each distinct PII entity in ``text`` as a ``TYPE: value`` line, in order of first appearance.
 
     Overlapping entities are resolved the same way as in :func:`redact_text`, so the list matches what would be
     redacted. Returns an empty string if no PII was found.
     """
     analyzer, anonymizer = _get_engines()
-    items = _resolve_overlaps(anonymizer, text, _analyze(analyzer, text, language, on_progress))
+    results = _apply_settings(_analyze(analyzer, text, language, on_progress), settings)
+    items = _resolve_overlaps(anonymizer, text, results)
     entities = dict.fromkeys((item.entity_type, item.text) for item in sorted(items, key=lambda item: item.start))
     return "\n".join(f"{entity_type}: {value}" for entity_type, value in entities)
 
 
-def contains_pii(text: str, language: str = "en", on_progress: ProgressCallback | None = None) -> bool:
+def contains_pii(
+    text: str, language: str = "en", on_progress: ProgressCallback | None = None, settings: Settings | None = None
+) -> bool:
     """Return whether ``text`` holds an entity that can identify a person.
 
-    Overlapping entities are resolved as in :func:`detect_pii` before ``NON_IDENTIFYING_TYPES`` are left out, so
-    the answer agrees with what the other tasks report, with one difference: a URL match holding an identifying
-    entity with a higher score is left out of the resolution first, as the Presidio resolution would otherwise let
-    the URL hide that entity, e.g. an email address in the link's query, which the other tasks report and replace
-    only as part of the URL. The chunks after the first one holding a counted entity are not analyzed, and the
-    progress is reported as complete.
+    The results that ``settings`` suppress are left out first, as in :func:`detect_pii`. Overlapping entities are
+    resolved as in :func:`detect_pii` before ``NON_IDENTIFYING_TYPES`` are left out, so the answer agrees with what
+    the other tasks report, with one difference: a URL match holding an identifying entity with a higher score is
+    left out of the resolution first, as the Presidio resolution would otherwise let the URL hide that entity, e.g.
+    an email address in the link's query, which the other tasks report and replace only as part of the URL. The
+    chunks after the first one holding a counted entity are not analyzed, and the progress is reported as complete.
     """
     analyzer, anonymizer = _get_engines()
     for start, end, chunk_results in _analyze_chunks(analyzer, text, language, on_progress):
-        items = _resolve_overlaps(anonymizer, text[start:end], _drop_outscored_urls(chunk_results))
+        chunk = text[start:end]
+        kept = _apply_settings(chunk_results, settings)
+        items = _resolve_overlaps(anonymizer, chunk, _drop_outscored_urls(kept))
         if any(item.entity_type not in NON_IDENTIFYING_TYPES for item in items):
             # The chunks after this one are left out; the last chunk has reported 100 already.
             if on_progress and end < len(text):
@@ -665,7 +683,7 @@ def contains_pii(text: str, language: str = "en", on_progress: ProgressCallback 
 
 
 def pseudonymize_text(
-    text: str, language: str = "en", on_progress: ProgressCallback | None = None
+    text: str, language: str = "en", on_progress: ProgressCallback | None = None, settings: Settings | None = None
 ) -> tuple[str, dict[str, str]]:
     """Replace every PII entity with a numbered placeholder per unique entity, e.g. ``<PERSON_1>``.
 
@@ -675,10 +693,11 @@ def pseudonymize_text(
     re-identification.
 
     A placeholder the text already holds is never assigned, so no key of the mapping occurs in the input and
-    the original text is restored by replacing each key in the output by its value.
+    the original text is restored by replacing each key in the output by its value. An entity that ``settings``
+    suppress stays in the text and out of the mapping.
     """
     analyzer, anonymizer = _get_engines()
-    results = _analyze(analyzer, text, language, on_progress)
+    results = _apply_settings(_analyze(analyzer, text, language, on_progress), settings)
     items = _resolve_overlaps(anonymizer, text, results)
     # Every bracketed token of the text, so it holds each placeholder the text already has.
     taken = set(re.findall(r"<[^<>]*>", text))
@@ -703,12 +722,18 @@ def pseudonymize_text(
         entity_type: OperatorConfig("custom", {"lambda": assign(entity_type)})
         for entity_type in {result.entity_type for result in results}
     }
-    pseudonymized = anonymizer.anonymize(text=text, analyzer_results=results, operators=operators).text
-    return pseudonymized, {placeholder: value for (_, value), placeholder in placeholders.items()}
+    return (
+        anonymizer.anonymize(text=text, analyzer_results=results, operators=operators).text,
+        {placeholder: value for (_, value), placeholder in placeholders.items()},
+    )
 
 
 def redact_text(
-    text: str, language: str | None = "en", on_progress: ProgressCallback | None = None, foreign_identifiers: bool = False
+    text: str,
+    language: str | None = "en",
+    on_progress: ProgressCallback | None = None,
+    foreign_identifiers: bool = False,
+    settings: Settings | None = None,
 ) -> str:
     """Replace every PII entity in ``text`` with a placeholder naming its type, e.g. ``<PERSON>``.
 
@@ -719,5 +744,5 @@ def redact_text(
     analyzer, anonymizer = _get_engines()
     if language is None:
         language = detect_language(text, analyzer.supported_languages) or "en"
-    results = _analyze(analyzer, text, language, on_progress, foreign_identifiers)
+    results = _apply_settings(_analyze(analyzer, text, language, on_progress, foreign_identifiers), settings)
     return anonymizer.anonymize(text=text, analyzer_results=results).text

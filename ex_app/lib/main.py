@@ -4,6 +4,7 @@
 """ExApp server providing TaskProcessing tasks and Files actions for detecting, redacting and pseudonymizing PII."""
 
 import asyncio
+import functools
 import json
 import logging
 import logging.handlers
@@ -30,6 +31,13 @@ from batch import (
     redact_file_copy,
     redact_folder,
 )
+from config import (
+    ADMIN_CONFIG_KEYS,
+    DEFAULT_SCORE_THRESHOLD,
+    ENV_SCORE_THRESHOLD,
+    Settings,
+    apply_admin_config,
+)
 from fastapi import BackgroundTasks, Depends, FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -50,6 +58,7 @@ from nc_py_api.ex_app.providers.task_processing import (
     TaskProcessingProvider,
     TaskType,
 )
+from nc_py_api.ex_app.ui.settings import SettingsField, SettingsFieldType, SettingsForm
 from nc_py_api.files import ActionFileInfo, ActionFileInfoEx, FsNode
 
 LOGGER = logging.getLogger(__name__)
@@ -142,6 +151,8 @@ def flush_logs(sender: logging.handlers.QueueListener) -> None:
 async def lifespan(app: FastAPI):
     log_sender = configure_logging()
     set_handlers(app, enabled_handler, default_init=False, trigger_handler=trigger_handler)
+    # The environment layer is read here, at startup, so a bad value is reported once and not on the first task.
+    await asyncio.to_thread(_env_settings)
     threading.Thread(target=resume_init, args=(NextcloudApp(),), daemon=True).start()
     worker = asyncio.create_task(process_tasks())
     yield
@@ -335,33 +346,30 @@ def _task_language(task_input: dict[str, Any]) -> str:
     return task_input.get("language") or "en"
 
 
-def handle_detect_pii(task_input: dict[str, Any], on_progress=None) -> dict[str, str]:
+def handle_detect_pii(task_input: dict[str, Any], on_progress=None, settings=None) -> dict[str, str]:
     return {
         "output": detect_pii(
-            task_input["input"], language=_task_language(task_input), on_progress=on_progress
+            task_input["input"], language=_task_language(task_input), on_progress=on_progress, settings=settings
         )
     }
 
 
-def handle_contains_pii(task_input: dict[str, Any], on_progress=None) -> dict[str, str]:
-    return {
-        "contains_pii": (
-            "true"
-            if contains_pii(task_input["input"], language=_task_language(task_input), on_progress=on_progress)
-            else "false"
-        )
-    }
+def handle_contains_pii(task_input: dict[str, Any], on_progress=None, settings=None) -> dict[str, str]:
+    found = contains_pii(
+        task_input["input"], language=_task_language(task_input), on_progress=on_progress, settings=settings
+    )
+    return {"contains_pii": "true" if found else "false"}
 
 
-def handle_redact_pii(task_input: dict[str, Any], on_progress=None) -> dict[str, str]:
+def handle_redact_pii(task_input: dict[str, Any], on_progress=None, settings=None) -> dict[str, str]:
     if task_input.get("mode", "simple") == "reversible":
         output, mapping = pseudonymize_text(
-            task_input["input"], language=_task_language(task_input), on_progress=on_progress
+            task_input["input"], language=_task_language(task_input), on_progress=on_progress, settings=settings
         )
         return {"output": output, "mapping": json.dumps(mapping, ensure_ascii=False)}
     return {
         "output": redact_text(
-            task_input["input"], language=_task_language(task_input), on_progress=on_progress
+            task_input["input"], language=_task_language(task_input), on_progress=on_progress, settings=settings
         )
     }
 
@@ -376,6 +384,101 @@ TASK_HANDLERS = {
     REDACT_PII_TASK_TYPE.id: handle_redact_pii,
     CONTAINS_PII_TASK_TYPE.id: handle_contains_pii,
 }
+
+# The declarative settings section AppAPI ships for ExApps ("ExApps Settings").
+ADMIN_SETTINGS_SECTION_ID = "declarative_settings"
+# The Nextcloud settings UI submits the form id with the app id prefix stripped, so an id
+# containing the prefix would make every real-UI save address an unregistered form and the
+# saved value would be silently dropped.
+ADMIN_SETTINGS_FORM_ID = "detection_settings"
+
+
+def admin_settings_form() -> SettingsForm:
+    """The admin-editable detection settings form (AppAPI declarative settings).
+
+    Field ids are the ``oc_appconfig_ex`` keys the pipeline resolves per task and file
+    action, so a value saved here overrides the environment variable of the same name (see
+    the config module). No field is pre-filled: a value in force that was not saved here comes
+    from the environment or is a built-in default, and the form cannot see the environment.
+    """
+    return SettingsForm(
+        id=ADMIN_SETTINGS_FORM_ID,
+        section_type="admin",
+        section_id=ADMIN_SETTINGS_SECTION_ID,
+        title="Text Anonymizer",
+        description=(
+            "Detection settings for every task and file action. A value saved here overrides"
+            " the environment variable of the same name and applies to work started after the"
+            " save; an empty field keeps the environment value. The field is empty until a value is saved:"
+            " the built-in default or the environment value is in force then, and greyed text in the"
+            " field is a placeholder, not a value."
+        ),
+        fields=[
+            SettingsField(
+                id=ENV_SCORE_THRESHOLD,
+                title="Detection confidence threshold",
+                type=SettingsFieldType.NUMBER,
+                default="",
+                description=(
+                    "Minimum confidence score, from 0.0 to 1.0, for an entity to be reported"
+                    " or redacted. No threshold is in force until a value is saved here or set"
+                    " in the environment: entities are reported regardless of confidence then."
+                    " The placeholder 0.5 is a suggestion to start from, not an active filter."
+                    " Recognizer scores cluster in coarse bands (checksum-backed"
+                    " recognizers such as IBANs and credit cards near 1.0, NER models near"
+                    " 0.85, URLs and phone numbers around 0.4 to 0.6), so raising the threshold"
+                    " drops whole entity types at a step instead of weakening detections one by"
+                    " one."
+                ),
+                placeholder=str(DEFAULT_SCORE_THRESHOLD),
+            ),
+        ],
+    )
+
+
+@functools.cache
+def _env_settings() -> Settings:
+    """The environment layer of the detection settings, read once per process: the environment of
+    the container does not change while the app runs. An invalid value falls back to the
+    default of its setting with a warning, instead of failing every task."""
+    return Settings.from_env()
+
+
+def _resolve_settings(records: Iterable[Any]) -> Settings:
+    """Detection settings in force: the environment values with the admin-saved appconfig ``records``
+    (what ``appconfig_ex.get_values`` returns) layered on top; the built-in defaults when nothing
+    is set, which the pipeline leaves the detections alone for."""
+    return apply_admin_config(_env_settings(), {record.key: record.value for record in records})
+
+
+def _environment_settings(error: Exception) -> Settings:
+    """The environment values alone, for when the admin-saved appconfig could not be read."""
+    LOGGER.warning("Admin detection settings could not be read, environment values stay in force: %s", error)
+    return _env_settings()
+
+
+async def _resolve_task_settings(nc: AsyncNextcloudApp) -> Settings:
+    """Detection settings for one task; a failed server read keeps the environment values.
+
+    The layering runs in a worker thread, so that the event loop, which answers heartbeats and
+    Files actions, never waits for it.
+    """
+    try:
+        records = await nc.appconfig_ex.get_values(list(ADMIN_CONFIG_KEYS))
+    except Exception as e:
+        return _environment_settings(e)
+    return await asyncio.to_thread(_resolve_settings, records)
+
+
+def _resolve_action_settings(nc: NextcloudApp) -> Settings:
+    """Detection settings for a Files action, through the synchronous client; a failed server read keeps the
+    environment values."""
+    try:
+        records = nc.appconfig_ex.get_values(list(ADMIN_CONFIG_KEYS))
+    except Exception as e:
+        return _environment_settings(e)
+    return _resolve_settings(records)
+
 
 # Set by `enabled_handler`, which runs in a worker thread.
 APP_ENABLED = threading.Event()
@@ -428,8 +531,9 @@ async def process_task(nc: AsyncNextcloudApp, task: dict[str, Any]) -> None:
 
     try:
         handler = TASK_HANDLERS[task["type"]]
+        settings = await _resolve_task_settings(nc)
         # Presidio is CPU-bound, so it runs in a worker thread to keep the event loop responsive.
-        output = await asyncio.to_thread(handler, task["input"], on_progress=on_progress)
+        output = await asyncio.to_thread(handler, task["input"], on_progress=on_progress, settings=settings)
     except Exception as e:
         await nc.log(LogLvl.ERROR, f"Failed to process task {task['id']}: {e}")
         await nc.providers.task_processing.report_result(
@@ -541,17 +645,18 @@ class OrphanedCopyError(Exception):
         self.copy_path = copy_path
 
 
-def pseudonymize_node(nc: NextcloudApp, node: FsNode) -> tuple[str, str]:
+def pseudonymize_node(nc: NextcloudApp, node: FsNode, settings: Settings) -> tuple[str, str]:
     """Write a pseudonymized copy of the text file ``node`` and the mapping beside it; return both paths.
 
-    Raises ``NotUtf8Error`` when ``node`` is not UTF-8 encoded text. The names of the pair are chosen after the
-    analysis and while ``COPY_WRITE_LOCK`` is held, until both files are written: two actions of this process never
-    share a mapping file, and a mapping belongs to the copy written with it. When the mapping cannot be written, the
-    copy is removed again, as it is of no use without its mapping; when that fails too, ``OrphanedCopyError`` names
-    the copy that stayed, and a later attempt writes the pair under the next free names.
+    The entities are detected with ``settings``. Raises ``NotUtf8Error`` when ``node`` is not UTF-8 encoded text.
+    The names of the pair are chosen after the analysis and while ``COPY_WRITE_LOCK`` is held, until both files are
+    written: two actions of this process never share a mapping file, and a mapping belongs to the copy written with
+    it. When the mapping cannot be written, the copy is removed again, as it is of no use without its mapping; when
+    that fails too, ``OrphanedCopyError`` names the copy that stayed, and a later attempt writes the pair under the
+    next free names.
     """
     text = download_text(nc, node)
-    pseudonymized, mapping = pseudonymize_text(text)
+    pseudonymized, mapping = pseudonymize_text(text, settings=settings)
     with COPY_WRITE_LOCK:
         copy_path, mapping_path = pseudonymized_copy_paths(nc, node.user_path)
         nc.files.upload(copy_path, pseudonymized)
@@ -580,12 +685,12 @@ def notify(nc: NextcloudApp, subject: str, message: str = "") -> None:
         LOGGER.warning("Could not notify the user, %s: %s", subject, e)
 
 
-def redact_in_its_language(text: str) -> str:
+def redact_in_its_language(text: str, settings: Settings | None = None) -> str:
     """Redact the text of a file: the Files actions have no language input, so the text decides its language.
 
     The identifiers of every supported language are redacted wherever the language of the text found nothing.
     """
-    return redact_text(text, language=None, foreign_identifiers=True)
+    return redact_text(text, language=None, foreign_identifiers=True, settings=settings)
 
 
 def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
@@ -600,7 +705,9 @@ def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
             nc.notifications.create(f"{node.name} is already a redacted copy")
             return
         try:
-            copy_path = redact_file_copy(nc, node, redact_in_its_language)
+            copy_path = redact_file_copy(
+                nc, node, functools.partial(redact_in_its_language, settings=_resolve_action_settings(nc))
+            )
         except OversizeFileError as e:
             notify(nc, f"Could not redact {node.name}", f"The file is {e.reason} and was skipped.")
             return
@@ -624,7 +731,7 @@ def pseudonymize_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
         if node is None or node.is_dir:
             notify(nc, failure, "The file could not be found.")
             return
-        copy_path, mapping_path = pseudonymize_node(nc, node)
+        copy_path, mapping_path = pseudonymize_node(nc, node, _resolve_action_settings(nc))
     except NotUtf8Error:
         notify(nc, failure, "The file is not a UTF-8 encoded text file.")
         return
@@ -670,7 +777,12 @@ def redact_folder_action(nc: NextcloudApp, dir_info: ActionFileInfo) -> None:
             return
         # A Files action has no task ID, so task progress cannot be reported through TaskProcessing;
         # each file is reported through the progress callback instead.
-        report = redact_folder(nc, node, redact=redact_in_its_language, on_progress=_log_batch_progress)
+        report = redact_folder(
+            nc,
+            node,
+            redact=functools.partial(redact_in_its_language, settings=_resolve_action_settings(nc)),
+            on_progress=_log_batch_progress,
+        )
         notify_batch_summary(nc, report)
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to redact text files in {dir_info.fileId}: {e}")
@@ -808,15 +920,23 @@ def enabled_handler(enabled: bool, nc: NextcloudApp) -> str:
         if enabled:
             for provider, task_type in TASK_PROCESSING_PROVIDERS:
                 nc.providers.task_processing.register(provider, task_type)
+            APP_ENABLED.set()
             for name, label, route, mime, order in FILES_ACTIONS:
                 nc.ui.files_dropdown_menu.register_ex(name, label, route, mime=mime, icon="img/icon.svg", order=order)
-            APP_ENABLED.set()
+            # Registering the form on every enable also refreshes its schema after upgrades
+            # (a re-registration edits the existing form in place). Its failure costs the form and not the
+            # tasks: an error returned from here makes Nextcloud disable the ExApp again.
+            try:
+                nc.ui.settings.register_form(admin_settings_form())
+            except Exception as e:
+                nc.log(LogLvl.ERROR, f"Failed to register the settings form: {e}")
         else:
             APP_ENABLED.clear()
             for provider, _ in TASK_PROCESSING_PROVIDERS:
                 nc.providers.task_processing.unregister(provider.id)
             for name, _, _, _, _ in FILES_ACTIONS:
                 nc.ui.files_dropdown_menu.unregister(name)
+            nc.ui.settings.unregister_form(ADMIN_SETTINGS_FORM_ID)
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to {'register' if enabled else 'unregister'} app features: {e}")
         # A non-empty string is shown to the Nextcloud administrator as an error.
