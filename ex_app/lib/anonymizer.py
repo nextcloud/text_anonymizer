@@ -606,25 +606,33 @@ def _analyze(
     return results
 
 
-def _resolve_kept(anonymizer: AnonymizerEngine, text: str, results: list[RecognizerResult]) -> EngineResult:
-    """Return the anonymizer's result for ``results`` with the keep operators.
+def _anonymize(
+    anonymizer: AnonymizerEngine,
+    text: str,
+    results: list[RecognizerResult],
+    operators: dict[str, OperatorConfig] | None = None,
+) -> EngineResult:
+    """Return the Presidio pass the tasks share: the overlaps in ``results`` resolved, then the operators run.
 
-    The result holds the entities left after the overlaps are resolved, each with its text, and the text the
-    operators rebuild. The rebuilt text is ``text`` itself, and the offsets of the entities address it, unless
-    two of the entities left overlap: their shared part is written twice then, and the offsets are counted from
-    the rebuilt text.
+    ``operators`` defaults to the replace operators of the redaction; the keep operators leave the text of every
+    entity in place. The entities are the same for both. With the keep operators the text of the result is what
+    the operators rebuild: ``text`` itself unless two of the entities overlap, as their shared part is written
+    twice then and the offsets are counted from the rebuilt text.
     """
-    return anonymizer.anonymize(text=text, analyzer_results=results, operators=_KEEP_OPERATORS)
+    return anonymizer.anonymize(text=text, analyzer_results=results, operators=operators)
 
 
 def _resolve_overlaps(
     anonymizer: AnonymizerEngine, text: str, results: list[RecognizerResult]
 ) -> list[OperatorResult]:
-    """Return the entities left after the overlaps in ``results`` are resolved as ``redact_text`` resolves them.
+    """Return the entities the redaction replaces in ``results``, each with the text it has in ``text``.
 
-    The same Presidio resolution, with keep operators.
+    They come out of the resolution ``redact_text`` runs, through :func:`_anonymize` with the keep operators: a
+    match contained in another is dropped, matches of one type that intersect become one, and so do neighbours of
+    one type that only spaces separate. Their offsets address the text the keep operators rebuild, which is not
+    ``text`` once two of the entities overlap (see :func:`_anonymize`).
     """
-    return _resolve_kept(anonymizer, text, results).items
+    return _anonymize(anonymizer, text, results, _KEEP_OPERATORS).items
 
 
 def _drop_outscored_urls(results: list[RecognizerResult]) -> list[RecognizerResult]:
@@ -736,7 +744,7 @@ def pseudonymize_text(
         for entity_type in {result.entity_type for result in results}
     }
     return (
-        anonymizer.anonymize(text=text, analyzer_results=results, operators=operators).text,
+        _anonymize(anonymizer, text, results, operators).text,
         {placeholder: value for (_, value), placeholder in placeholders.items()},
     )
 
@@ -758,4 +766,4 @@ def redact_text(
     if language is None:
         language = detect_language(text, analyzer.supported_languages) or "en"
     results = _apply_settings(_analyze(analyzer, text, language, on_progress, foreign_identifiers), text, settings)
-    return anonymizer.anonymize(text=text, analyzer_results=results).text
+    return _anonymize(anonymizer, text, results).text
