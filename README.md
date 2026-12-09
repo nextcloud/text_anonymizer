@@ -76,8 +76,11 @@ environment sets is removed by removing the variable.
   for example `URL,DATE_TIME`. Default: none. In the reversible mode and the "Pseudonymize text" action an ignored
   entity stays in the text and out of the mapping, and **Contains sensitive text?** does not count it. An ignored
   `URL` no longer hides the entities inside it, so a phone number in a link then counts.
-- `TEXT_ANONYMIZER_ALLOW_PATTERNS` — regular expressions, one per line; a detected entity whose text matches,
-  or that sits inside a match, is kept as-is, for example public company names. Default: none.
+- `TEXT_ANONYMIZER_ALLOW_PATTERNS` — regular expressions, one per line; a detected entity is kept as-is when one of
+  them matches its whole text, or when it sits inside a match of one, for example public company names. A pattern
+  that matches only part of a longer name does not keep it: `Paris` keeps Paris, not Paris Hilton. A pattern that
+  is invalid, that can match nothing (such as `(Inc\.)?` or `.*`) or that takes too long on a text is ignored with a
+  warning in the ExApp log. Default: none.
 
 Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see Presidio's
 [list of supported entities](https://presidio.dataprivacystack.org/supported_entities/)).
