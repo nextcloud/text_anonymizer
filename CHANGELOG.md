@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ignored entity types, set by administrators under Administration settings (ExApps Settings) or through the
   `TEXT_ANONYMIZER_IGNORED_ENTITY_TYPES` environment variable, e.g. `URL,DATE_TIME`. Every task and Files action
   leaves out the entities of these types. None are ignored until a list is set.
+- Allow-list patterns, set by administrators under Administration settings (ExApps Settings) or through the
+  `TEXT_ANONYMIZER_ALLOW_PATTERNS` environment variable: regular expressions for what must never be redacted, e.g.
+  public company names. Every task and Files action keeps an entity that a pattern matches as a whole, or that sits
+  inside a match. A pattern that is invalid, too broad or too slow is ignored with a warning.
 
 ### Changed
 

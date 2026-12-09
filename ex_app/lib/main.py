@@ -34,6 +34,7 @@ from batch import (
 from config import (
     ADMIN_CONFIG_KEYS,
     DEFAULT_SCORE_THRESHOLD,
+    ENV_ALLOW_PATTERNS,
     ENV_IGNORED_ENTITY_TYPES,
     ENV_SCORE_THRESHOLD,
     Settings,
@@ -445,6 +446,28 @@ def admin_settings_form() -> SettingsForm:
                 ),
                 placeholder="URL,DATE_TIME",
             ),
+            SettingsField(
+                id=ENV_ALLOW_PATTERNS,
+                title="Allow-list patterns",
+                type=SettingsFieldType.TEXT,
+                default="",
+                description=(
+                    "Regular expressions; a detected entity is kept as-is when one matches its"
+                    " whole text, or when the entity sits inside a match of one, for example public"
+                    " company names. A pattern that is only part of a longer name keeps nothing:"
+                    " Paris keeps Paris, not Paris Hilton. The field takes one line, so join several"
+                    " patterns with | and put the longest first: Nextcloud GmbH|Nextcloud|Acme"
+                    " Corp (not with commas: a comma is part of the expression). A pattern that is"
+                    " invalid, that stands for any text (it can match nothing, such as (Inc\\.)? or"
+                    " .*, or it matches .+ or \\w+, which match a short string of ordinary letters"
+                    " and digits the app tries it on), that would keep one of the made-up names, card"
+                    " numbers, IBANs, phone numbers, IP addresses or digit runs of six or more digits"
+                    " planted in the app's sample text (as [^\\n]{8,}, \\w{4,} or \\d{6,} do), or that"
+                    " takes too long on a text is ignored; the ExApp log says which. A pattern names"
+                    " what is to be kept, not a whole kind of personal data. Default: none."
+                ),
+                placeholder="Nextcloud GmbH|Acme Corp",
+            ),
         ],
     )
 
@@ -473,8 +496,8 @@ def _environment_settings(error: Exception) -> Settings:
 async def _resolve_task_settings(nc: AsyncNextcloudApp) -> Settings:
     """Detection settings for one task; a failed server read keeps the environment values.
 
-    The layering runs in a worker thread, so that the event loop, which answers heartbeats and
-    Files actions, never waits for it.
+    The layering runs in a worker thread: a new admin pattern is compiled and tried there, and the
+    engine holds the GIL while it matches.
     """
     try:
         records = await nc.appconfig_ex.get_values(list(ADMIN_CONFIG_KEYS))
