@@ -55,8 +55,9 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
   possible, and the task progress is reported to Nextcloud after each chunk.
 - **Picks up tasks quickly.** On Nextcloud 33 and later, Nextcloud notifies the app as soon as a new task is
   scheduled. On older versions, the app checks for new tasks every 5 seconds.
-- **Configurable detection.** Administrators can set a confidence threshold under Administration settings
-  (ExApps Settings), with an environment-variable fallback. See [Configuration](#configuration).
+- **Configurable detection.** Administrators can set a confidence threshold and ignore entity types under
+  Administration settings (ExApps Settings), with environment-variable fallbacks. See
+  [Configuration](#configuration).
 
 ## Configuration
 
@@ -69,6 +70,10 @@ overrides the environment variable, and the environment variable overrides the b
   form shows 0.5 as a placeholder, a suggestion to start from. The threshold applies to every task and Files
   action. In the reversible mode an entity below it stays in the text and out of the mapping. **Contains sensitive
   text?** answers `true` only for an entity at or above it.
+- `TEXT_ANONYMIZER_IGNORED_ENTITY_TYPES` — comma-separated entity types that are never reported or redacted,
+  for example `URL,DATE_TIME`. Default: none.
+Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see Presidio's
+[list of supported entities](https://presidio.dataprivacystack.org/supported_entities/)).
 
 ## Screenshots
 

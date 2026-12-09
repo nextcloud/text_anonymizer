@@ -34,6 +34,7 @@ from batch import (
 from config import (
     ADMIN_CONFIG_KEYS,
     DEFAULT_SCORE_THRESHOLD,
+    ENV_IGNORED_ENTITY_TYPES,
     ENV_SCORE_THRESHOLD,
     Settings,
     apply_admin_config,
@@ -431,6 +432,17 @@ def admin_settings_form() -> SettingsForm:
                     " one."
                 ),
                 placeholder=str(DEFAULT_SCORE_THRESHOLD),
+            ),
+            SettingsField(
+                id=ENV_IGNORED_ENTITY_TYPES,
+                title="Ignored entity types",
+                type=SettingsFieldType.TEXT,
+                default="",
+                description=(
+                    "Comma-separated entity types that are never reported or redacted, for"
+                    " example URL,DATE_TIME. Default: none."
+                ),
+                placeholder="URL,DATE_TIME",
             ),
         ],
     )
