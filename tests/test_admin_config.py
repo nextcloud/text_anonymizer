@@ -16,10 +16,12 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import regex
 from presidio_analyzer import RecognizerResult
 
 import anonymizer
 import batch
+import config
 from config import (
     ADMIN_CONFIG_KEYS,
     DEFAULT_SCORE_THRESHOLD,
@@ -141,6 +143,8 @@ def test_allow_patterns_drop_invalid_lines_with_a_warning(caplog) -> None:
     "pattern",
     [
         "Nextcloud GmbH",
+        "Berlin",
+        "Nextcloud GmbH|Acme Corp",
         r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}",
         r"\+1 \(\d{3}\) \d{3}-\d{4}",
         r"example\.(com|org)",
@@ -267,6 +271,28 @@ def test_admin_form_shows_the_threshold_as_a_placeholder_and_not_as_a_value() ->
     )
 
 
+def test_admin_form_says_which_allow_list_patterns_are_ignored() -> None:
+    description = next(f for f in _form().fields if f.id == ENV_ALLOW_PATTERNS).description
+    assert "stands for any text" in description
+    assert ".+ or \\w+" in description
+
+
+def test_the_readme_and_the_form_say_what_a_pattern_is_tried_on() -> None:
+    """Both say the same about a pattern that stands for a whole kind of personal data.
+
+    That it is tried on a sample text, what that text plants, and what a pattern must do instead.
+    """
+    root = Path(__file__).resolve().parents[1]
+    readme = " ".join((root / "README.md").read_text(encoding="utf-8").replace("`", "").split())
+    form = next(f for f in _form().fields if f.id == ENV_ALLOW_PATTERNS).description
+    form = " ".join(form.split())
+    for text in (readme, form):
+        assert "sample text" in text
+        assert "made-up names" in text and "card numbers" in text and "IBANs" in text and "phone numbers" in text
+        assert "digit runs of six or more" in text
+        assert "names what is to be kept" in text
+
+
 def test_admin_form_threshold_field_is_a_number() -> None:
     threshold_field = next(f for f in _form().fields if f.id == ENV_SCORE_THRESHOLD)
     assert threshold_field.type == SettingsFieldType.NUMBER
@@ -374,14 +400,48 @@ def test_task_handlers_pass_the_settings_on(monkeypatch, task_type: str, functio
     detect.assert_called_once_with("Alice met Bob.", language="en", on_progress=None, settings=settings)
 
 
+def test_a_pattern_is_compiled_once_per_pattern_text(monkeypatch) -> None:
+    """Compiling a pattern and trying it on the samples is the costly part of parsing the settings.
+
+    It happens once per pattern text and process, wherever the text comes from: the environment, an admin value, or
+    the settings an analysis filters with.
+    """
+    compiles: list[str] = []
+    real_compile = regex.compile
+
+    def counting_compile(source, *args, **kwargs):
+        compiles.append(source)
+        return real_compile(source, *args, **kwargs)
+
+    monkeypatch.setattr(config.regex, "compile", counting_compile)
+    settings = apply_admin_config(Settings(), {ENV_ALLOW_PATTERNS: "Berlin|Acme Corp"})
+    results = [_result("LOCATION", 0, 6, 0.85), _result("ORGANIZATION", 11, 20, 0.85)]
+    text = "Berlin and Acme Corp."
+    for _ in range(3):
+        assert filter_results(results, text, settings) == []
+        assert Settings.from_env({"TEXT_ANONYMIZER_ALLOW_PATTERNS": "Berlin\nAcme Corp"}).allow_patterns == (
+            "Berlin",
+            "Acme Corp",
+        )
+    assert sorted(compiles) == ["Acme Corp", "Berlin", "Berlin|Acme Corp"]
+
+
 def test_an_invalid_admin_value_is_logged_once_per_value_and_key(caplog) -> None:
-    """Every task layers the admin values again; an invalid value is warned about once, not on every task."""
-    invalid = {ENV_IGNORED_ENTITY_TYPES: " , ,", ENV_SCORE_THRESHOLD: "0,5"}
+    """Every task layers the admin values again; an invalid value is warned about once, not on every task.
+
+    A changed value is parsed and logged anew.
+    """
+    invalid = {ENV_ALLOW_PATTERNS: "([unclosed", ENV_IGNORED_ENTITY_TYPES: " , ,", ENV_SCORE_THRESHOLD: "0,5"}
     with caplog.at_level(logging.WARNING, logger="text_anonymizer.config"):
         for _ in range(4):
             assert apply_admin_config(Settings(), invalid) == Settings()
-    assert caplog.text.count("holds nothing valid, the lower level stays in force") == 1
+    assert caplog.text.count("Ignoring invalid allow-list pattern '([unclosed'") == 1
+    assert caplog.text.count("holds nothing valid, the lower level stays in force") == 2
     assert caplog.text.count("Ignoring invalid admin value for TEXT_ANONYMIZER_SCORE_THRESHOLD: '0,5'") == 1
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="text_anonymizer.config"):
+        apply_admin_config(Settings(), {ENV_ALLOW_PATTERNS: "([another"})
+    assert caplog.text.count("Ignoring invalid allow-list pattern '([another'") == 1
 
 
 def test_info_xml_declares_the_environment_fallbacks() -> None:
