@@ -44,7 +44,7 @@ sys.path.insert(0, str(REPO_ROOT / "ex_app" / "lib"))
 
 # The public detect/redact API returns text without offsets, but a span-based benchmark needs the
 # entities of the app's own pipeline, analysis and overlap resolution included, as spans.
-from anonymizer import _analyze, _apply_settings, _get_engines, _resolve_kept  # noqa: E402
+from anonymizer import _KEEP_OPERATORS, _analyze, _anonymize, _apply_settings, _get_engines  # noqa: E402
 from config import Settings, _parse_score_threshold, parse_allow_patterns, parse_ignored_entity_types  # noqa: E402
 
 DEFAULT_DATASET = Path(__file__).resolve().parent / "dataset.jsonl"
@@ -170,7 +170,7 @@ def _located_items(anonymizer: AnonymizerEngine, text: str, results: list[Recogn
     offsets reads other than its own; on a repetitive text every slice reads the same, and only the text the
     keep operators rebuild, which differs from ``text``, tells then.
     """
-    kept = _resolve_kept(anonymizer, text, results)
+    kept = _anonymize(anonymizer, text, results, _KEEP_OPERATORS)
     items = sorted(kept.items, key=lambda item: item.start)
     shifted = next((item for item in items if text[item.start : item.end] != item.text), None)
     if shifted is not None:

@@ -27,6 +27,7 @@ from presidio_analyzer import RecognizerResult
 from presidio_analyzer.predefined_recognizers.nlp_engine_recognizers.spacy_recognizer import SpacyRecognizer
 from presidio_analyzer.recognizer_registry.recognizer_registry_provider import RecognizerRegistryProvider
 from presidio_anonymizer import AnonymizerEngine
+from presidio_anonymizer.entities import EngineResult
 
 EVALS_DIR = Path(__file__).resolve().parents[1] / "evals"
 
@@ -738,6 +739,72 @@ def test_partly_overlapping_entities_are_listed_and_redacted_whole(monkeypatch) 
         eval_run._located_items(engines[1], PARTLY_OVERLAPPING_TEXT, list(PARTLY_OVERLAPPING_RESULTS))
 
 
+JOHN_SMITH_BERLIN_RESULTS = (
+    RecognizerResult("PERSON", 0, 10, 0.85),
+    RecognizerResult("LOCATION", 5, 17, 0.6),
+)
+
+
+@pytest.mark.parametrize(
+    ("between", "second_phone", "kept_phones", "listed", "placeholders"),
+    [
+        (
+            " or ",
+            (45, 62),
+            [(24, 41), (45, 62)],
+            ["+1 (212) 555-0100", "+1 (212) 555-0101"],
+            "<PHONE_NUMBER> or <PHONE_NUMBER>",
+        ),
+        (
+            " ",
+            (42, 59),
+            [(24, 59)],
+            ["+1 (212) 555-0100 +1 (212) 555-0101"],
+            "<PHONE_NUMBER>",
+        ),
+        (
+            "\u00a0",
+            (42, 59),
+            [(24, 41), (42, 59)],
+            ["+1 (212) 555-0100", "+1 (212) 555-0101"],
+            "<PHONE_NUMBER>\u00a0<PHONE_NUMBER>",
+        ),
+    ],
+    ids=["a-word-between", "one-space", "a-no-break-space"],
+)
+def test_two_phone_numbers_after_a_partly_overlapping_pair_are_listed_as_the_redaction_takes_them(
+    monkeypatch, between, second_phone, kept_phones, listed, placeholders
+) -> None:
+    """His second case of the fifth review round, pinned.
+
+    After PERSON ``John Smith`` and LOCATION ``Smith Berlin`` overlap partly, the keep pass counts the offsets of
+    everything that follows from the text it rebuilds, five characters longer: shifted by five, the texts right.
+    Two phone numbers stay two entities unless only spaces separate them: Presidio merges such neighbours of one
+    type before the operators run, the redaction replaces them with one placeholder, and the list names them as
+    one value. Every value listed is in the text.
+    """
+    text = f"John Smith Berlin. Call +1 (212) 555-0100{between}+1 (212) 555-0101."
+    phone_results = (RecognizerResult("PHONE_NUMBER", start, end, 0.4) for start, end in ((24, 41), second_phone))
+    results = [*JOHN_SMITH_BERLIN_RESULTS, *phone_results]
+    engines = (None, AnonymizerEngine())
+    monkeypatch.setattr(anonymizer, "_get_engines", lambda: engines)
+    monkeypatch.setattr(anonymizer, "_analyze", lambda *args: list(results))
+
+    assert anonymizer.detect_pii(text) == "\n".join(
+        ["PERSON: John Smith", "LOCATION: Smith Berlin", *(f"PHONE_NUMBER: {value}" for value in listed)]
+    )
+    assert anonymizer.redact_text(text) == f"<PERSON><LOCATION>. Call {placeholders}."
+    assert all(value in text for value in listed)
+    kept = sorted(_keep_pass(engines[1], text, tuple(results)).items, key=lambda item: item.start)
+    assert [(item.entity_type, item.text) for item in kept] == [
+        ("PERSON", "John Smith"),
+        ("LOCATION", "Smith Berlin"),
+        *(("PHONE_NUMBER", text[start:end]) for start, end in kept_phones),
+    ]
+    shifted_phones = [(start + 5, end + 5) for start, end in kept_phones]
+    assert [(item.start, item.end) for item in kept] == [(0, 10), (10, 22), *shifted_phones]
+
+
 REPETITIVE_TEXT = "abababab abababab"
 REPETITIVE_RESULTS = (
     RecognizerResult("PERSON", 0, 3, 0.85),
@@ -762,7 +829,7 @@ def test_a_repetitive_text_where_every_slice_reads_the_same_is_refused(monkeypat
     with pytest.raises(eval_run.UnscorableText, match="text rebuilt with the keep operators differs from the input"):
         eval_run._located_items(engines[1], REPETITIVE_TEXT, list(REPETITIVE_RESULTS))
 
-    kept = anonymizer._resolve_kept(engines[1], REPETITIVE_TEXT, list(REPETITIVE_RESULTS))
+    kept = _keep_pass(engines[1], REPETITIVE_TEXT, REPETITIVE_RESULTS)
     assert sorted((item.entity_type, item.start, item.end, item.text) for item in kept.items) == [
         ("LOCATION", 3, 6, "bab"),
         ("PERSON", 0, 3, "aba"),
@@ -770,17 +837,36 @@ def test_a_repetitive_text_where_every_slice_reads_the_same_is_refused(monkeypat
     assert kept.text == "ababababab abababab"
 
 
-def test_the_keep_pass_is_shared_by_the_tasks_and_the_benchmark(monkeypatch) -> None:
-    """The items of the helper are those of the result the benchmark checks, for the same text and results."""
+def _keep_pass(engine: AnonymizerEngine, text: str, results: tuple[RecognizerResult, ...]) -> EngineResult:
+    """The benchmark's pass on ``text``: the shared Presidio pass with the keep operators."""
+    return anonymizer._anonymize(engine, text, list(results), anonymizer._KEEP_OPERATORS)
+
+
+def test_the_redaction_the_list_and_the_benchmark_run_one_presidio_pass(monkeypatch) -> None:
+    """The three go through the same call, so the entities of one cannot drift from those of another.
+
+    The redaction runs it with the replace operators, the list and the benchmark with the keep operators.
+    """
     engines = (None, AnonymizerEngine())
     monkeypatch.setattr(anonymizer, "_get_engines", lambda: engines)
+    monkeypatch.setattr(eval_run, "_get_engines", lambda: engines)
     monkeypatch.setattr(anonymizer, "_analyze", lambda *args: list(PARTLY_OVERLAPPING_RESULTS))
+    passes = []
+    real = anonymizer._anonymize
 
-    kept = anonymizer._resolve_kept(engines[1], PARTLY_OVERLAPPING_TEXT, list(PARTLY_OVERLAPPING_RESULTS))
-    resolved = anonymizer._resolve_overlaps(engines[1], PARTLY_OVERLAPPING_TEXT, list(PARTLY_OVERLAPPING_RESULTS))
+    def recording(anonymizer_engine, text, results, operators=None):
+        passes.append(operators)
+        return real(anonymizer_engine, text, results, operators)
 
-    assert kept.items == resolved
-    assert kept.text == "Mail to john@example.comexample.com/path"
+    monkeypatch.setattr(anonymizer, "_anonymize", recording)
+    monkeypatch.setattr(eval_run, "_anonymize", recording)  # the runner imports the pass by name
+
+    assert anonymizer.redact_text(PARTLY_OVERLAPPING_TEXT) == "Mail to <EMAIL_ADDRESS><URL>"
+    assert anonymizer.detect_pii(PARTLY_OVERLAPPING_TEXT) == "EMAIL_ADDRESS: john@example.com\nURL: example.com/path"
+    with pytest.raises(eval_run.UnscorableText):
+        eval_run._located_items(engines[1], PARTLY_OVERLAPPING_TEXT, list(PARTLY_OVERLAPPING_RESULTS))
+
+    assert passes == [None, anonymizer._KEEP_OPERATORS, anonymizer._KEEP_OPERATORS]
 
 
 def test_a_repetitive_text_is_skipped_with_the_rebuilt_text_as_the_reason(tmp_path: Path, capsys, monkeypatch) -> None:
@@ -823,7 +909,7 @@ def test_an_entity_left_inside_another_by_a_merge_of_neighbours_shifts_the_offse
     engines = (None, AnonymizerEngine())
     monkeypatch.setattr(eval_run, "_get_engines", lambda: engines)
 
-    kept = anonymizer._resolve_kept(engines[1], CONTAINED_TEXT, list(CONTAINED_RESULTS))
+    kept = _keep_pass(engines[1], CONTAINED_TEXT, CONTAINED_RESULTS)
 
     assert sorted((item.entity_type, item.start, item.end, item.text) for item in kept.items) == [
         ("LOCATION", 12, 20, "bcdefg h"),
@@ -862,7 +948,7 @@ def test_a_text_is_refused_exactly_when_the_keep_operators_do_not_rebuild_it(mon
     engines = (None, AnonymizerEngine())
     monkeypatch.setattr(eval_run, "_get_engines", lambda: engines)
 
-    kept = anonymizer._resolve_kept(engines[1], text, list(results))
+    kept = _keep_pass(engines[1], text, tuple(results))
 
     assert (kept.text == text) is scorable
     if scorable:
