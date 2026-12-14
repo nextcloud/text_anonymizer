@@ -69,13 +69,13 @@ def test_an_invalid_threshold_in_the_environment_keeps_the_other_environment_set
     """One bad value used to throw out the whole environment layer, here the allow-list next to it."""
     monkeypatch.setenv(ENV_SCORE_THRESHOLD, "0,5")
     monkeypatch.setenv(ENV_ALLOW_PATTERNS, "Jane Doe")
-    expected = Settings(allow_patterns=("Jane Doe",))
     for resolved in (resolve_task(make_nc()), resolve_action(make_nc())):
         assert resolved.score_threshold is None
+        assert resolved.allow_patterns == ("Jane Doe",)
 
     text = "Jane Doe lives at 10 Downing Street."
     results = [RecognizerResult("PERSON", 0, 8, 0.85), RecognizerResult("LOCATION", 18, 36, 0.85)]
-    assert filter_results(results, text, expected) == [results[1]]
+    assert filter_results(results, text, Settings(allow_patterns=("Jane Doe",))) == [results[1]]
 
 
 def test_a_warning_about_the_environment_is_logged_once_not_on_every_task(monkeypatch, caplog):
