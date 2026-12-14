@@ -21,8 +21,8 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 - **Redact text files**: a "Redact text" action in Files that saves a redacted copy next to the original text file, which is left unchanged.
 - **Pseudonymize text files**: a "Pseudonymize text" action in Files that does the same as the reversible mode of the redact task for a file: it saves a pseudonymized copy next to the original text file, with a JSON file holding the mapping from its placeholders to the original values.
 - **Redact all text files in a folder**: a "Redact all text files" action in Files that redacts every text file in the folder and its subfolders, saves a copy next to each original and reports the outcome in one notification. Beyond text files it takes structured text such as JSON, YAML, XML and shell scripts. Files larger than the size limit are skipped, by this action and by "Redact text".
-- **Configurable detection**: administrators can set a confidence threshold under Administration settings (ExApps
-  Settings), with an environment-variable fallback.
+- **Configurable detection**: administrators can set a confidence threshold and ignore entity types under Administration
+  settings (ExApps Settings), with environment-variable fallbacks.
 - Detects names, email addresses, phone numbers, locations, dates, credit card numbers, IBANs, IP addresses, URLs and more.
 - Handles long texts and reports task progress.
 
@@ -71,6 +71,11 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 				<name>TEXT_ANONYMIZER_SCORE_THRESHOLD</name>
 				<display-name>Detection confidence threshold</display-name>
 				<description>Optional. Environment fallback for the admin setting of the same name (Administration settings, ExApps Settings): a value an admin saves there overrides this one. Minimum confidence score (0.0 to 1.0) for an entity to be reported or redacted; until this or the admin setting is set, entities are reported regardless of confidence. Suggested value: 0.5.</description>
+			</variable>
+			<variable>
+				<name>TEXT_ANONYMIZER_IGNORED_ENTITY_TYPES</name>
+				<display-name>Ignored entity types</display-name>
+				<description>Optional. Environment fallback for the admin setting of the same name (Administration settings, ExApps Settings). Comma-separated entity types that are never reported or redacted, for example URL,DATE_TIME. Default: empty.</description>
 			</variable>
 		</environment-variables>
 		<routes>
