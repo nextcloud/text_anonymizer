@@ -414,3 +414,86 @@ def test_a_pattern_with_a_brace_or_a_named_escape_keeps_what_re_says_it_names(en
     """
     engines(*rules)
     assert anonymizer.redact_text(text, settings=Settings(allow_patterns=(pattern,))) == redacted
+
+
+def test_an_allow_listed_entity_of_the_text_language_does_not_hide_a_foreign_identifier(monkeypatch):
+    """An allow-listed span over part of a foreign identifier must not push out that identifier."""
+    from test_file_language import IdentifierAnalyzer
+
+    class AllowListOverlapAnalyzer(IdentifierAnalyzer):
+        entities = {"en": {"PERSON", "DATE_TIME"}, "de": {"PERSON", "DE_PASSPORT", "DE_SOCIAL_SECURITY"}}
+        found = {"15070649": "DATE_TIME", "15070649C103": "DE_SOCIAL_SECURITY"}
+        scores = {"DATE_TIME": 0.8, "DE_SOCIAL_SECURITY": 0.6}
+
+        def analyze(self, text, language, entities=None, score_threshold=None, nlp_artifacts=None):
+            if nlp_artifacts is None:
+                nlp_artifacts = self.nlp_engine.process_text(text, language)
+            results = []
+            for value, kind in self.found.items():
+                if kind not in self.entities[language] or (entities is not None and kind not in entities):
+                    continue
+                score = self.scores.get(kind, 1.0)
+                if score_threshold is not None and score < score_threshold:
+                    continue
+                start = 0
+                while (pos := text.find(value, start)) != -1:
+                    results.append(RecognizerResult(kind, pos, pos + len(value), score))
+                    start = pos + len(value)
+            return results
+
+    monkeypatch.setattr(anonymizer, "_get_engines", lambda: (AllowListOverlapAnalyzer(), AnonymizerEngine()))
+    text = "Issued 15070649, Rentenversicherungsnummer: 15070649C103"
+    settings = Settings(allow_patterns=("15070649",))
+
+    redacted = anonymizer.redact_text(text, language="en", foreign_identifiers=True, settings=settings)
+
+    assert redacted == "Issued 15070649, Rentenversicherungsnummer: <DE_SOCIAL_SECURITY>"
+    assert "15070649C103" not in redacted
+
+
+def test_a_timed_out_allow_pattern_warns_once_over_a_multi_chunk_file(monkeypatch, caplog):
+    """In the Files redaction with foreign identifiers, a pattern that runs out of time warns once, not per chunk.
+
+    The file holds an identifier of another language too: the German pass finds a candidate, and the settings still
+    run once, on the whole file.
+    """
+    from test_file_language import IdentifierAnalyzer
+
+    class MultiChunkAnalyzer(IdentifierAnalyzer):
+        found = {"Anna Meyer": "PERSON", "L01X00T44": "DE_PASSPORT"}
+
+        def analyze(self, text, language, entities=None, score_threshold=None, nlp_artifacts=None):
+            results = []
+            for value, kind in self.found.items():
+                if kind not in self.entities[language] or (entities is not None and kind not in entities):
+                    continue
+                start = 0
+                while (pos := text.find(value, start)) != -1:
+                    results.append(RecognizerResult(kind, pos, pos + len(value), 0.9))
+                    start = pos + len(value)
+            return results
+
+    monkeypatch.setattr(anonymizer, "_get_engines", lambda: (MultiChunkAnalyzer(), AnonymizerEngine()))
+    monkeypatch.setattr(config, "_ALLOW_PATTERN_PROBE", ())
+    monkeypatch.setattr(config, "ALLOW_PATTERN_TIME_BUDGET", 0.0)
+    monkeypatch.setattr(config, "ALLOW_PATTERN_SECONDS_PER_CHARACTER", 0.0)
+    texts = []
+    original = anonymizer._apply_settings
+
+    def recording(results, text, settings):
+        texts.append(text)
+        return original(results, text, settings)
+
+    monkeypatch.setattr(anonymizer, "_apply_settings", recording)
+    text = ("Anna Meyer grew up in Berlin and works with Acme on open source software. " * 140 + "\n") * 6
+    text += "Personalausweis: L01X00T44\n"
+    assert len(anonymizer._chunk_bounds(text, anonymizer.CHUNK_SIZE)) >= 6
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        redacted = anonymizer.redact_text(
+            text, language="en", foreign_identifiers=True, settings=Settings(allow_patterns=("Anna Meyer",))
+        )
+
+    assert caplog.text.count("Ignoring allow-list pattern") == 1
+    assert texts == [text]
+    assert "<DE_PASSPORT>" in redacted

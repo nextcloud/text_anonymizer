@@ -75,7 +75,8 @@ environment sets is removed by removing the variable.
 - `TEXT_ANONYMIZER_IGNORED_ENTITY_TYPES` — comma-separated entity types that are never reported or redacted,
   for example `URL,DATE_TIME`. Default: none. In the reversible mode and the "Pseudonymize text" action an ignored
   entity stays in the text and out of the mapping, and **Contains sensitive text?** does not count it. An ignored
-  `URL` no longer hides the entities inside it, so a phone number in a link then counts.
+  `URL` no longer hides the entities inside it, so a phone number in a link then counts. In a file, an ignored entity
+  no longer hides an identifier of another language either.
 - `TEXT_ANONYMIZER_ALLOW_PATTERNS` — regular expressions, one per line, or several joined with `|` on one line (the
   admin form takes a single line, so use `|` there and not commas, a comma being part of the expression). A detected
   entity is kept as-is when one of them matches its whole text, or when it sits inside a match of one, for example
@@ -86,6 +87,10 @@ environment sets is removed by removing the variable.
   made-up names, card numbers, IBANs, phone numbers, IP addresses or digit runs of six or more digits planted in the
   app's sample text (as `[^\n]{8,}`, `\w{4,}` or `\d{6,}` do), or that takes too long on a text is ignored with a
   warning in the ExApp log. A pattern names what is to be kept, not a whole kind of personal data. Default: none.
+  In the reversible mode an allow-listed entity stays in the text and out of the mapping, and **Contains sensitive
+  text?** does not count it. That task matches the patterns in each chunk of 10,000 characters on its own, so a
+  match across a chunk boundary keeps nothing there. In a file, an allow-listed entity does not hide an identifier
+  of another language.
 
 Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see Presidio's
 [list of supported entities](https://presidio.dataprivacystack.org/supported_entities/)).
