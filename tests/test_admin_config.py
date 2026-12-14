@@ -88,6 +88,13 @@ def test_unset_or_empty_admin_key_keeps_the_env_value() -> None:
         assert apply_admin_config(base, values) == base
 
 
+def test_admin_form_says_that_an_invalid_value_keeps_the_environment_value() -> None:
+    description = _form().description
+    assert "keeps the environment value" in description
+    assert "holds nothing valid" in description
+    assert "removed by removing that variable" in description
+
+
 @pytest.mark.parametrize("bad", ["0,5", "abc", "1.5", "-0.1", "nan", "inf"])
 def test_invalid_env_threshold_fails_soft_and_keeps_the_other_settings(caplog, bad: str) -> None:
     """One bad value in the environment hides none of the others: the threshold stays unset and filters nothing."""
@@ -292,10 +299,11 @@ def test_task_handlers_pass_the_settings_on(monkeypatch, task_type: str, functio
 
 def test_an_invalid_admin_value_is_logged_once_per_value_and_key(caplog) -> None:
     """Every task layers the admin values again; an invalid value is warned about once, not on every task."""
-    invalid = {ENV_SCORE_THRESHOLD: "0,5"}
+    invalid = {ENV_IGNORED_ENTITY_TYPES: " , ,", ENV_SCORE_THRESHOLD: "0,5"}
     with caplog.at_level(logging.WARNING, logger="text_anonymizer.config"):
         for _ in range(4):
             assert apply_admin_config(Settings(), invalid) == Settings()
+    assert caplog.text.count("holds nothing valid, the lower level stays in force") == 1
     assert caplog.text.count("Ignoring invalid admin value for TEXT_ANONYMIZER_SCORE_THRESHOLD: '0,5'") == 1
 def test_info_xml_declares_the_environment_fallbacks() -> None:
     """AppAPI only passes declared variable names into the container.

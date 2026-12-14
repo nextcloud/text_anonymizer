@@ -4,7 +4,8 @@
 """Detection settings: built-in defaults, environment overrides and admin appconfig overrides.
 
 Values are resolved lowest to highest: built-in default, ``TEXT_ANONYMIZER_*`` environment
-variable, admin value saved through the declarative settings form (``oc_appconfig_ex``). The
+variable, admin value saved through the declarative settings form (``oc_appconfig_ex``). An admin
+value that is empty or holds nothing valid keeps the level below. The
 declarative form stores by field id, so the form field ids and the appconfig keys are the
 environment variable names (see :data:`ADMIN_CONFIG_KEYS`).
 
@@ -105,15 +106,33 @@ def _admin_value(values: Mapping[str, str], key: str) -> str:
     return (values.get(key) or "").strip()
 
 
+def _warn_yields_nothing(key: str, raw: str) -> None:
+    """Log that the admin value ``raw`` of ``key`` holds nothing valid, so the lower level stays."""
+    LOGGER.warning("Ignoring admin value for %s: %r holds nothing valid, the lower level stays in force", key, raw)
+
+
 @functools.lru_cache(maxsize=256)
 def _admin_threshold(raw: str) -> float | None:
     """The threshold in the admin value ``raw``, parsed once per value and process."""
     return _parse_layered_threshold(raw, "admin")
 
 
+@functools.lru_cache(maxsize=256)
+def _admin_ignored_types(raw: str) -> frozenset[str]:
+    """The entity types in the admin value ``raw``, parsed once per value and process.
+
+    An empty set when the value holds none: the warning is logged once per value then.
+    """
+    types = parse_ignored_entity_types(raw)
+    if not types and raw:
+        _warn_yields_nothing(ENV_IGNORED_ENTITY_TYPES, raw)
+    return types
+
+
 def forget_cached() -> None:
     """Forget the admin values parsed so far: the next use parses them anew."""
-    _admin_threshold.cache_clear()
+    for cached in (_admin_threshold, _admin_ignored_types):
+        cached.cache_clear()
 
 
 def apply_admin_config(base: Settings, values: Mapping[str, str]) -> Settings:
@@ -130,9 +149,8 @@ def apply_admin_config(base: Settings, values: Mapping[str, str]) -> Settings:
     raw = _admin_value(values, ENV_SCORE_THRESHOLD)
     if raw and (threshold := _admin_threshold(raw)) is not None:
         overrides["score_threshold"] = threshold
-    raw = values.get(ENV_IGNORED_ENTITY_TYPES)
-    if raw is not None and raw.strip():
-        overrides["ignored_entity_types"] = parse_ignored_entity_types(raw)
+    if types := _admin_ignored_types(_admin_value(values, ENV_IGNORED_ENTITY_TYPES)):
+        overrides["ignored_entity_types"] = types
     return replace(base, **overrides) if overrides else base
 
 

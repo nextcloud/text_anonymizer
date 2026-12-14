@@ -91,6 +91,7 @@ class IdentifierAnalyzer:
     supported_languages = ["en", "de"]
     entities = {"en": {"PERSON"}, "de": {"PERSON", "DE_PASSPORT", "DE_SOCIAL_SECURITY"}}
     found = {"L01X00T44": "DE_PASSPORT", "15070649C103": "DE_SOCIAL_SECURITY", "Anna Müller": "PERSON"}
+    scores: dict[str, float] = {}
 
     def __init__(self):
         self.calls = []
@@ -104,11 +105,14 @@ class IdentifierAnalyzer:
         if nlp_artifacts is None:
             nlp_artifacts = self.nlp_engine.process_text(text, language)
         self.calls.append((language, entities, score_threshold, nlp_artifacts.language))
-        return [
-            RecognizerResult(kind, text.index(value), text.index(value) + len(value), 1.0)
-            for value, kind in self.found.items()
-            if value in text and kind in self.entities[language] and (entities is None or kind in entities)
-        ]
+        results = []
+        for value, kind in self.found.items():
+            if value in text and kind in self.entities[language] and (entities is None or kind in entities):
+                score = self.scores.get(kind, 1.0)
+                if score_threshold is not None and score < score_threshold:
+                    continue
+                results.append(RecognizerResult(kind, text.index(value), text.index(value) + len(value), score))
+        return results
 
 
 @pytest.fixture
@@ -253,6 +257,195 @@ def test_an_identifier_scored_higher_than_what_the_text_language_found_wins(monk
 
     assert "<DE_PASSPORT>" in redacted
     assert "UUID" not in redacted
+
+
+class DateOverlapAnalyzer(IdentifierAnalyzer):
+    """Stand-in where the text's language types the date prefix of a German social security number."""
+
+    entities = {"en": {"PERSON", "DATE_TIME"}, "de": {"PERSON", "DE_PASSPORT", "DE_SOCIAL_SECURITY"}}
+    found = {"15070649": "DATE_TIME", "15070649C103": "DE_SOCIAL_SECURITY"}
+    scores = {"DATE_TIME": 0.8, "DE_SOCIAL_SECURITY": 0.6}
+
+
+def test_an_ignored_type_of_the_text_language_does_not_hide_a_foreign_identifier(monkeypatch):
+    """A higher-scoring span whose type the settings ignore must not push out an identifier of another language."""
+    monkeypatch.setattr(anonymizer, "_get_engines", lambda: (DateOverlapAnalyzer(), AnonymizerEngine()))
+    settings = Settings(ignored_entity_types=frozenset({"DATE_TIME"}))
+
+    redacted = anonymizer.redact_text(
+        "Rentenversicherungsnummer: 15070649C103", language="en", foreign_identifiers=True, settings=settings
+    )
+
+    assert redacted == "Rentenversicherungsnummer: <DE_SOCIAL_SECURITY>"
+    assert "15070649C103" not in redacted
+
+
+def test_a_kept_result_of_the_text_language_still_takes_precedence_over_a_foreign_identifier(monkeypatch):
+    """A higher-scoring span of the text's language that the settings keep still outranks a foreign one."""
+    identifier = "15070649C103"
+
+    class FullOverlapAnalyzer(IdentifierAnalyzer):
+        entities = {"en": {"PERSON", "DATE_TIME"}, "de": {"PERSON", "DE_SOCIAL_SECURITY"}}
+
+        def analyze(self, text, language, entities=None, score_threshold=None, nlp_artifacts=None):
+            if identifier not in text:
+                return []
+            kind, score = ("DATE_TIME", 0.8) if language == "en" else ("DE_SOCIAL_SECURITY", 0.6)
+            return [RecognizerResult(kind, text.index(identifier), text.index(identifier) + len(identifier), score)]
+
+    monkeypatch.setattr(anonymizer, "_get_engines", lambda: (FullOverlapAnalyzer(), AnonymizerEngine()))
+
+    redacted = anonymizer.redact_text(
+        f"Rentenversicherungsnummer: {identifier}",
+        language="en",
+        foreign_identifiers=True,
+        settings=Settings(ignored_entity_types=frozenset({"URL"})),
+    )
+
+    assert "<DATE_TIME>" in redacted
+    assert "DE_SOCIAL_SECURITY" not in redacted
+    assert identifier not in redacted
+
+
+def test_an_ignored_type_of_another_language_is_still_dropped(analyzer):
+    """Ignoring a foreign identifier's entity type leaves that identifier in clear text."""
+    settings = Settings(ignored_entity_types=frozenset({"DE_SOCIAL_SECURITY"}))
+
+    redacted = anonymizer.redact_text(LETTER, language=None, foreign_identifiers=True, settings=settings)
+
+    assert "15070649C103" in redacted
+    assert "DE_SOCIAL_SECURITY" not in redacted
+    assert "<DE_PASSPORT>" in redacted
+
+
+def test_a_foreign_identifier_respects_the_score_threshold(analyzer):
+    """A foreign identifier below the threshold is dropped and one above it is kept when nothing intersects it."""
+    analyzer.scores = {"DE_SOCIAL_SECURITY": 0.6, "DE_PASSPORT": 0.9}
+    settings = Settings(score_threshold=0.8)
+
+    redacted = anonymizer.redact_text(
+        "Personalausweis: L01X00T44\nRentenversicherungsnummer: 15070649C103",
+        language="en",
+        foreign_identifiers=True,
+        settings=settings,
+    )
+
+    assert "15070649C103" in redacted
+    assert "DE_SOCIAL_SECURITY" not in redacted
+    assert "<DE_PASSPORT>" in redacted
+    assert "L01X00T44" not in redacted
+
+
+def test_settings_are_applied_once_per_analysis_not_once_per_chunk(monkeypatch):
+    """With foreign identifiers, the settings run once on the whole text, whatever the number of chunks."""
+    monkeypatch.setattr(anonymizer, "_get_engines", lambda: (DateOverlapAnalyzer(), AnonymizerEngine()))
+    settings = Settings(ignored_entity_types=frozenset({"DATE_TIME"}))
+    calls = 0
+    original = anonymizer._apply_settings
+
+    def counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    def redactions(text):
+        """The number of calls of the settings during one redaction of ``text``, and its output."""
+        nonlocal calls
+        calls = 0
+        redacted = anonymizer.redact_text(text, language="en", foreign_identifiers=True, settings=settings)
+        return calls, redacted
+
+    monkeypatch.setattr(anonymizer, "_apply_settings", counting)
+    line = "Rentenversicherungsnummer: 15070649C103\n"
+    long_text = "Ordinary text in a long file.\n" * 350 * 6 + line
+    assert len(anonymizer._chunk_bounds(long_text, anonymizer.CHUNK_SIZE)) >= 6
+
+    one_chunk, redacted = redactions(line)
+    six_chunks, long_redacted = redactions(long_text)
+
+    assert one_chunk == six_chunks == 1
+    assert "<DE_SOCIAL_SECURITY>" in redacted
+    assert "<DE_SOCIAL_SECURITY>" in long_redacted
+    assert "15070649C103" not in long_redacted
+
+
+class EveryOccurrenceAnalyzer(IdentifierAnalyzer):
+    """Stand-in that finds every occurrence of what it knows, in the chunk it is given."""
+
+    found = {"Anna": "PERSON", "L01X00T44": "DE_PASSPORT"}
+
+    def analyze(self, text, language, entities=None, score_threshold=None, nlp_artifacts=None):
+        results = []
+        for value, kind in self.found.items():
+            if kind not in self.entities[language] or (entities is not None and kind not in entities):
+                continue
+            position = 0
+            while (position := text.find(value, position)) != -1:
+                results.append(RecognizerResult(kind, position, position + len(value), self.scores.get(kind, 1.0)))
+                position += len(value)
+        return results
+
+
+def test_a_candidate_of_another_language_meets_the_results_of_its_own_chunk_only(monkeypatch):
+    """Each candidate of another language is compared with the results of its own chunk, not of the whole file."""
+    calls = 0
+    intersects = RecognizerResult.intersects
+
+    def counting(self, other):
+        nonlocal calls
+        calls += 1
+        return intersects(self, other)
+
+    monkeypatch.setattr(RecognizerResult, "intersects", counting)
+    monkeypatch.setattr(anonymizer, "CHUNK_SIZE", 80)
+    monkeypatch.setattr(anonymizer, "_get_engines", lambda: (EveryOccurrenceAnalyzer(), AnonymizerEngine()))
+    # Three chunks of five lines of sixteen characters: 6, 1 and 2 names and 1, 3 and 2 identifiers, none overlapping.
+    filler = "...............\n"
+    text = (
+        "Anna and Anna..\n" * 3
+        + "L01X00T44......\n"
+        + filler
+        + "Anna L01X00T44.\n"
+        + "L01X00T44......\n" * 2
+        + filler * 2
+        + "Anna and Anna..\n"
+        + "L01X00T44......\n" * 2
+        + filler * 2
+    )
+    bounds = anonymizer._chunk_bounds(text, anonymizer.CHUNK_SIZE)
+    assert len(bounds) == 3
+    assert [text[start:end].count("Anna") for start, end in bounds] == [6, 1, 2]
+    assert [text[start:end].count("L01X00T44") for start, end in bounds] == [1, 3, 2]
+
+    redacted = anonymizer.redact_text(text, language="en", foreign_identifiers=True)
+
+    assert calls == 6 * 1 + 1 * 3 + 2 * 2
+    assert redacted.count("<PERSON>") == 6 + 1 + 2
+    assert redacted.count("<DE_PASSPORT>") == 1 + 3 + 2
+    assert "Anna" not in redacted
+    assert "L01X00T44" not in redacted
+
+
+class ThreeLanguageAnalyzer(IdentifierAnalyzer):
+    """Stand-in with a third language: German reads the first digits of a French social security number as a tax id."""
+
+    supported_languages = ["en", "de", "fr"]
+    entities = {"en": {"PERSON"}, "de": {"PERSON", "DE_TAX_ID"}, "fr": {"FR_SOCIAL_SECURITY"}}
+    found = {"18412764510": "DE_TAX_ID", "184127645108946": "FR_SOCIAL_SECURITY"}
+    scores = {"DE_TAX_ID": 0.9, "FR_SOCIAL_SECURITY": 0.6}
+
+
+def test_an_ignored_identifier_of_another_language_does_not_hide_one_of_a_third(monkeypatch):
+    """A candidate of another language that the settings drop must not push out an identifier of a third one."""
+    monkeypatch.setattr(anonymizer, "_get_engines", lambda: (ThreeLanguageAnalyzer(), AnonymizerEngine()))
+    settings = Settings(ignored_entity_types=frozenset({"DE_TAX_ID"}))
+
+    redacted = anonymizer.redact_text(
+        "Numéro de sécurité sociale : 184127645108946", language="en", foreign_identifiers=True, settings=settings
+    )
+
+    assert redacted == "Numéro de sécurité sociale : <FR_SOCIAL_SECURITY>"
+    assert "184127645108946" not in redacted
 
 
 def test_files_action_lets_the_text_decide_the_language(monkeypatch):
