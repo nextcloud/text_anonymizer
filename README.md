@@ -76,6 +76,7 @@ environment sets is removed by removing the variable.
   for example `URL,DATE_TIME`. Default: none. In the reversible mode and the "Pseudonymize text" action an ignored
   entity stays in the text and out of the mapping, and **Contains sensitive text?** does not count it. An ignored
   `URL` no longer hides the entities inside it, so a phone number in a link then counts.
+
 Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see Presidio's
 [list of supported entities](https://presidio.dataprivacystack.org/supported_entities/)).
 
