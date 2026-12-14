@@ -113,8 +113,9 @@ def test_nothing_set_anywhere_resolves_to_the_built_in_defaults_which_filter_not
     """The resolvers say what is in force and nothing more: the built-in defaults are what nothing set comes to,
     and the pipeline alone decides that they leave the detections untouched."""
     assert resolve(make_nc()) == Settings()
+    text = "Anna Meyer works in Berlin."
     results = [RecognizerResult("PERSON", 0, 10, 0.85), RecognizerResult("LOCATION", 20, 26, 0.85)]
-    assert anonymizer._apply_settings(results, resolve(make_nc())) == results
+    assert anonymizer._apply_settings(results, text, resolve(make_nc())) == results
 
 
 @pytest.mark.parametrize("resolve", [resolve_task, resolve_action], ids=["task", "action"])
@@ -151,9 +152,10 @@ def test_a_blank_admin_value_keeps_the_environment_value_without_a_warning(monke
 
 
 def test_the_settings_of_a_task_are_layered_off_the_event_loop(monkeypatch):
-    """The layering of a task runs in a worker thread, off the event loop that answers heartbeats and actions.
+    """Compiling and trying a new admin pattern can take time, and the engine holds the GIL while it matches.
 
-    A Files action runs in a thread of its own already.
+    So the layering of a task runs in a worker thread, not on the event loop that answers heartbeats and Files
+    actions; a Files action runs in a thread of its own already.
     """
     threads = []
     layer = main._resolve_settings
