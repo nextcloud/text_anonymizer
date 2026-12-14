@@ -15,7 +15,7 @@ import main
 
 @pytest.fixture(autouse=True)
 def nothing_remembered():
-    """Forget the environment settings and the parsed admin values before each test.
+    """Forget the environment settings, the compiled patterns and the parsed admin values before each test.
 
     A test that sets an environment variable or saves an admin value leaves nothing for the next one, whatever the
     order of the run; ``_env_settings`` and the caches of ``config`` are kept for the life of the process otherwise.

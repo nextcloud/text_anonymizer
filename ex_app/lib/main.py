@@ -458,8 +458,13 @@ def admin_settings_form() -> SettingsForm:
                     " Paris keeps Paris, not Paris Hilton. The field takes one line, so join several"
                     " patterns with | and put the longest first: Nextcloud GmbH|Nextcloud|Acme"
                     " Corp (not with commas: a comma is part of the expression). A pattern that is"
-                    " invalid, that can match nothing (such as (Inc\\.)? or .*) or that takes too"
-                    " long on a text is ignored; the ExApp log says which. Default: none."
+                    " invalid, that stands for any text (it can match nothing, such as (Inc\\.)? or"
+                    " .*, or it matches .+ or \\w+, which match a short string of ordinary letters"
+                    " and digits the app tries it on), that would keep one of the made-up names, card"
+                    " numbers, IBANs, phone numbers, IP addresses or digit runs of six or more digits"
+                    " planted in the app's sample text (as [^\\n]{8,}, \\w{4,} or \\d{6,} do), or that"
+                    " takes too long on a text is ignored; the ExApp log says which. A pattern names"
+                    " what is to be kept, not a whole kind of personal data. Default: none."
                 ),
                 placeholder="Nextcloud GmbH|Acme Corp",
             ),

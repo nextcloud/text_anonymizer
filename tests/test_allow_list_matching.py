@@ -87,13 +87,22 @@ def _kept_by_scanning(pattern, results, text):
 @pytest.mark.parametrize(
     ("text", "detection", "pattern", "redacted"),
     [
-        pytest.param("Paris Hilton attended the premiere.", "Paris Hilton", "Paris", "<PERSON> attended the premiere.", id="reviewer"),
+        pytest.param(
+            "Paris Hilton attended the premiere.",
+            "Paris Hilton",
+            "Paris",
+            "<PERSON> attended the premiere.",
+            id="part-of-a-name",
+        ),
         pytest.param("Nextcloud GmbH employs Anna Meyer.", "Nextcloud GmbH", "Nextcloud", "<PERSON> employs Anna Meyer.", id="company"),
         pytest.param("Berlin was founded in 1237.", "Berlin", "erli", "<PERSON> was founded in 1237.", id="inside-a-word"),
     ],
 )
 def test_a_pattern_that_is_only_part_of_a_name_does_not_keep_it(engines, text, detection, pattern, redacted):
-    """The unanchored search kept the whole name for a pattern that named only a part of it."""
+    """A pattern that names only a part of a name keeps nothing.
+
+    Neither the name nor what the pattern matches inside it.
+    """
     engines(("PERSON", detection))
     assert anonymizer.redact_text(text, settings=Settings(allow_patterns=(pattern,))) == redacted
 
@@ -152,15 +161,148 @@ def test_a_detection_longer_than_the_pattern_is_not_kept():
 
 @pytest.mark.parametrize("pattern", [r"(Inc\.)?", ".*", "Acme Corp|", "a*", "x?", r"(?:Acme Corp)*"])
 def test_a_pattern_that_can_match_nothing_is_refused(caplog, pattern):
-    """Such a pattern is a mistake (an optional group or a trailing bar) and used to keep every detection."""
+    """Such a pattern is a mistake (an optional group or a trailing bar); in force, it would keep every detection."""
     with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
         assert parse_allow_patterns(pattern) == ()
     assert repr(pattern) in caplog.text and "it can match nothing" in caplog.text
 
 
-@pytest.mark.parametrize("pattern", [r"Nextcloud( GmbH)?", "Acme Corp", r"\w+"])
+@pytest.mark.parametrize("pattern", [r"Nextcloud( GmbH)?", "Acme Corp", "Berlin", "Anna Meyer", r"\d{4}"])
 def test_a_pattern_that_needs_at_least_one_character_is_accepted(pattern):
     assert parse_allow_patterns(pattern)[0][0] == pattern
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        pytest.param(".+", id="anything"),
+        pytest.param(r"\w+", id="a-word"),
+        pytest.param(r"\S+", id="a-run-without-a-space"),
+        pytest.param(r"[^,]+", id="anything-but-a-comma"),
+        pytest.param(r"\D+", id="anything-but-a-digit"),
+        pytest.param(r"[A-Z][a-z]+", id="a-capitalised-word"),
+        pytest.param(r"\w+ \w+", id="two-words"),
+        pytest.param(r"\d+", id="a-number"),
+        pytest.param("(?i)abc", id="a-sample-case-insensitively"),
+    ],
+)
+def test_a_pattern_that_matches_a_sample_string_is_refused(caplog, pattern):
+    """Such a pattern stands for any text and would keep every detection, or nearly.
+
+    A pattern is tried on a few strings of ordinary words and numbers, and one that matches one of
+    them is ignored.
+    """
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        assert parse_allow_patterns(pattern) == ()
+    assert repr(pattern) in caplog.text and "it would stand for any text" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        pytest.param(r"[^\n]{8,}", id="anything-on-a-line"),
+        pytest.param(r"\w{4,}", id="a-run-of-letters"),
+        pytest.param(r"\d{6,}", id="a-run-of-digits"),
+        pytest.param(r"[a-z]{5,}", id="lowercase-letters"),
+        pytest.param(r"[A-Z]{4,}", id="uppercase-letters"),
+        pytest.param(r"[A-Za-z]{9,}", id="mixed-case-letters"),
+        pytest.param(r"[A-Za-z]{12}", id="an-exact-run-of-letters"),
+        pytest.param(r"[^,]{9,}", id="anything-but-a-comma"),
+        pytest.param(r"\D{9,}", id="anything-but-a-digit"),
+        pytest.param(r".{9,}", id="any-characters"),
+        pytest.param(r"(?:[a-z]|[0-9]){6,}", id="an-alternation-of-classes"),
+        pytest.param(r"(?:.{2}){5,}", id="the-dot-with-quantifiers"),
+        pytest.param(r"[\w.-]{8,}", id="a-class-with-escapes"),
+        pytest.param(r"[0-9]{16}", id="an-exact-run-of-digits"),
+        pytest.param(r".{4999}", id="an-exact-run-of-characters"),
+        pytest.param(r"[^\x00-\x7F]{3,}", id="non-ascii-characters"),
+        pytest.param(r"[\u0400-\u04FF]+", id="cyrillic-letters"),
+        pytest.param(r".+\.", id="a-sentence"),
+        pytest.param(r'"[^"]+"', id="a-quoted-span"),
+        pytest.param(r"\([^)]+\)", id="a-parenthesised-span"),
+        pytest.param(r"Dear [^,]+", id="a-salutation"),
+        pytest.param(r"\d{4} \d{4} \d{4} \d{4}", id="card-numbers-with-spaces"),
+        pytest.param(r"3[47]\d{13}", id="amex-card-numbers"),
+        pytest.param(r"[A-Z]{2}\d{2}[A-Z0-9]{12,30}", id="ibans"),
+        pytest.param(r"\+49 \d+ \d+", id="german-phone-numbers"),
+        pytest.param(r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}", id="ip-addresses"),
+    ],
+)
+def test_a_pattern_that_would_keep_a_whole_kind_of_personal_data_is_refused(caplog, pattern):
+    """Such a pattern keeps every name, every card number or everything on a line of text.
+
+    It stands for a kind of personal data, not for what the administrator meant to keep. The pattern is tried on a
+    sample text with made-up names, card numbers, IBANs, phone numbers, IP addresses and runs of digits planted in
+    it, the way an analysis tries it; one that keeps any of them is ignored. The sample text is described by
+    ``test_the_sample_text_plants_what_a_pattern_must_not_keep``.
+    """
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        assert parse_allow_patterns(pattern) == ()
+    assert repr(pattern) in caplog.text and "it would keep" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "pattern", [r"\d{2}", r"\d{4}", r"\d{5}", r"\d{2}\.\d{2}\.\d{4}", r"10\.\d{1,3}\.\d{1,3}\.\d{1,3}"]
+)
+def test_a_pattern_for_a_short_run_of_digits_is_accepted(pattern):
+    """A run of at most five digits is a year, a code or a postal code, not an account, a card or a phone number.
+
+    A longer run is one of those, so from six digits on such a pattern is refused, in the tests above and below.
+    """
+    assert parse_allow_patterns(pattern)[0][0] == pattern
+
+
+@pytest.mark.parametrize("length", [6, 9, 10, 12, 15, 16, 19, 20, 32], ids=str)
+def test_a_pattern_for_a_run_of_digits_of_that_length_is_refused(length):
+    """A run of six or more digits is refused at any length up to the longest that occurs, an IBAN's."""
+    assert parse_allow_patterns(rf"\d{{{length}}}") == ()
+
+
+def test_the_sample_text_plants_what_a_pattern_must_not_keep():
+    """The sample text of the refusals above: two texts with made-up detections planted as a recognizer finds them.
+
+    One has a line per planted detection, each in one of the surroundings of ordinary text (a salutation, a quotation,
+    ...); the other is one line of exactly ``CHUNK_SIZE`` characters, the longest a chunk of an analysis holds, so that
+    a pattern needing more characters than a chunk can never match inside one. Every planted value is a detection.
+    """
+    multi_line, long_line = config._ALLOW_PATTERN_PROBE
+    assert len(long_line[0]) == anonymizer.CHUNK_SIZE and "\n" not in long_line[0]
+    assert "\n" in multi_line[0]
+    assert len(multi_line[1]) == len(config._PROBE_CANARIES) * len(config._PROBE_CONTEXTS)
+    planted = set()
+    for text, detections in config._ALLOW_PATTERN_PROBE:
+        for result in detections:
+            value = text[result.start : result.end]
+            planted.add(value)
+            assert value.strip() == value
+    kinds = {result.entity_type for _, detections in config._ALLOW_PATTERN_PROBE for result in detections}
+    assert {"PERSON", "CREDIT_CARD", "IBAN_CODE", "PHONE_NUMBER", "IP_ADDRESS", "ID"} <= kinds
+    for length in range(6, 33):
+        assert any(len(value) == length and value.isdigit() for value in planted), length
+    assert any(any(ord(char) > 0x7F for char in value) for value in planted)  # a name in another script
+    assert not any("@" in value for value in planted), "no e-mail address: the README's e-mail regex must stay accepted"
+
+
+def test_a_refused_wildcard_keeps_nothing_unredacted(engines):
+    text = "Anna Meyer works at Acme Corp in Berlin."
+    engines(("PERSON", "Anna Meyer"), ("ORGANIZATION", "Acme Corp"), ("LOCATION", "Berlin"))
+    assert anonymizer.redact_text(text, settings=Settings(allow_patterns=(".+",))) == (
+        "<PERSON> works at <ORGANIZATION> in <LOCATION>."
+    )
+
+
+def test_a_sample_the_pattern_takes_too_long_on_is_refused(monkeypatch, caplog):
+    """The samples are tried under the cap of one call.
+
+    A pattern that cannot answer on a string of a few characters in time is ignored, not left to
+    every task to run out of time.
+    """
+    monkeypatch.setattr(config, "_ALLOW_PATTERN_SAMPLES", ("a" * 40 + "b",), raising=False)
+    monkeypatch.setattr(config, "ALLOW_PATTERN_CALL_TIME_CAP", 0.05)
+    assert regex.compile(r"(?:a|aa)+$").fullmatch("a" * 40) is not None  # a match is quick: it is the b that takes long
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        assert parse_allow_patterns(r"(?:a|aa)+$") == ()
+    assert "it takes too long" in caplog.text
 
 
 def test_a_pattern_with_zero_length_matches_keeps_nothing(engines):
@@ -178,8 +320,8 @@ def test_a_detection_without_text_is_never_suppressed_by_the_allow_list():
         assert filter_results([empty], text, Settings(allow_patterns=(pattern,))) == [empty]
 
 
-def test_an_optional_group_no_longer_leaves_the_redacted_copy_unredacted(engines):
-    r"""The reviewer's example: (Inc\.)? used to keep every entity, so the redacted copy came back as the original."""
+def test_an_optional_group_leaves_the_redacted_copy_redacted(engines):
+    r"""(Inc\.)? would match the empty string at the start of every entity, so the copy would be the original."""
     text = "Anna Meyer works at Acme Corp in Berlin."
     engines(("PERSON", "Anna Meyer"), ("ORGANIZATION", "Acme Corp"), ("LOCATION", "Berlin"))
     assert anonymizer.redact_text(text, settings=Settings(allow_patterns=(r"(Inc\.)?",))) == (
@@ -212,10 +354,9 @@ def test_line_breaks_are_still_separators_for_the_environment_variable():
 
 
 def test_a_literal_pattern_keeps_its_detections_on_a_long_text(caplog):
-    """The maintainer's case: a 230 KB text with 15,000 detections and the pattern Berlin.
+    """A 230 KB text with 15,000 detections and the pattern Berlin takes under a second.
 
-    For every detection that the two whole-text matches did not keep, the lookup went through all the
-    regions of the pattern, 7,500 x 7,500 times here, until the budget ran out and nothing was kept.
+    Every Berlin is kept, and nothing is logged.
     """
     text, results = _long_text(7500)
     with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
@@ -262,12 +403,14 @@ def test_the_enclosing_region_is_found_as_by_looking_through_every_one():
                      (("ORGANIZATION", "{note}"), ("PERSON", "Anna Meyer")), "<PERSON> saw {note} in Berlin.",
                      id="braces-around-a-word"),
         pytest.param("Ann{e<=1}", "Ann{e<=1} works in Berlin.", (("PERSON", "Ann{e<=1}"), ("LOCATION", "Berlin")),
-                     "Ann{e<=1} works in <LOCATION>.", id="what-was-refused-as-fuzzy"),
+                     "Ann{e<=1} works in <LOCATION>.", id="a-fuzzy-match-constraint"),
 
     ],
 )
 def test_a_pattern_with_a_brace_or_a_named_escape_keeps_what_re_says_it_names(engines, pattern, text, rules, redacted):
-    """The reviewer's examples: the check for fuzzy matches refused the named escapes of Unicode and every
-    brace in a comment, so the names these patterns cover were redacted."""
+    """Named escapes of Unicode and braces in a comment or a group mean what re says they mean.
+
+    The names these patterns cover are kept.
+    """
     engines(*rules)
     assert anonymizer.redact_text(text, settings=Settings(allow_patterns=(pattern,))) == redacted

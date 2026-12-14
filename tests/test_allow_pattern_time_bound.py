@@ -110,6 +110,7 @@ def test_a_pattern_that_runs_out_of_time_is_dropped_whole_and_logged_every_time(
     once per process leaves an administrator who reads the log later without a word about it."""
     monkeypatch.setattr(config, "ALLOW_PATTERN_TIME_BUDGET", 0.0)
     monkeypatch.setattr(config, "ALLOW_PATTERN_SECONDS_PER_CHARACTER", 0.0)
+    monkeypatch.setattr(config, "_ALLOW_PATTERN_PROBE", ())  # the admission of the pattern is not what is measured
     text = "Anna Meyer works in Berlin."
     results = [_result(0, 10), _result(20, 26)]
     settings = Settings(allow_patterns=("Berlin",))
@@ -176,9 +177,15 @@ def _reads_the_same(compiled, plain):
     )
 
 
-def test_an_accepted_pattern_is_read_by_the_engine_as_re_reads_it():
+def test_an_accepted_pattern_is_read_by_the_engine_as_re_reads_it(monkeypatch):
     """What the engine is given must mean what Python's re says it means, over patterns put together at
-    random: braces, escapes, classes, groups, flags, comments, counted repeats and fuzzy constraints."""
+    random: braces, escapes, classes, groups, flags, comments, counted repeats and fuzzy constraints.
+
+    The sample text is left out here: it would refuse many of these patterns for what they keep, which is not
+    what is compared, and a pattern that backtracks on a text that long would hold ``re``, which has no timeout. What
+    the sample text refuses is pinned by ``test_allow_list_matching.py``.
+    """
+    monkeypatch.setattr(config, "_ALLOW_PATTERN_PROBE", ())
     tokens = ["a", "b", r"\N{LATIN SMALL LETTER A}", "[ab]", "[{]", "[^{]", r"\{", "}", "{", "e", "i", "s", "d",
               "<=", "<", "1", "2", ",", "(", ")", "(?:", "(?x)", "(?x:", "(?-x:", "(?#c)", "#", " ", "*", "+", "?",
               "|", "^", "$", r"\b", "\\"]
@@ -195,7 +202,10 @@ def test_an_accepted_pattern_is_read_by_the_engine_as_re_reads_it():
             except re.error:
                 continue
             parsed = parse_allow_patterns(source)
-            if plain.fullmatch("") is not None:
+            stands_for_any_text = plain.fullmatch("") is not None or any(
+                plain.fullmatch(sample) for sample in config._ALLOW_PATTERN_SAMPLES
+            )
+            if stands_for_any_text:  # refused before it comes to what the engine reads
                 assert parsed == (), source
                 continue
             assert len(parsed) == 1, source
@@ -335,10 +345,12 @@ def _burn_the_gil(stop):
 
 
 def test_a_sound_pattern_is_not_skipped_next_to_threads_that_work_at_the_same_time(caplog):
-    """The case of the maintainer: a file action and a task worker run CPU-heavy work at the same time. The
-    budget was counted on the wall clock, so a sound pattern ran out of it while it waited for the GIL. The
-    engine also gives the GIL up during a match and queues to take it back, which stretched the pass over
-    many seconds for a few hundredths of a second of work."""
+    """A file action and a task worker can run CPU-heavy work at the same time without a skip.
+
+    Waiting is not work: the budget counts the processor time of the thread, and the engine keeps
+    the GIL during a match instead of queuing to take it back, so the sound pattern is kept and the
+    pass stays short.
+    """
     text, results = _text_with_detections(4000)
     settings = Settings(allow_patterns=("Berlin",))
     assert filter_results(results, text, settings) == results[0::2]
@@ -359,9 +371,10 @@ def test_a_sound_pattern_is_not_skipped_next_to_threads_that_work_at_the_same_ti
     assert caplog.text == ""
 
 
-#: A pattern that is slow in one search: on a text of words, every start position fails after trying the
-#: partitions of the words up to the next dot, and the text has thousands of them.
-SLOW_IN_ONE_MATCH = r"(\w+\s?)+$"
+#: A pattern that is slow in one search and names nothing the sample strings hold: on a text of words,
+#: every start position fails after trying the partitions of the words up to the next dot, and the text
+#: has thousands of them.
+SLOW_IN_ONE_MATCH = r"(\w+\s?)+[.;]$"
 
 
 def _text_of_words(lines):
@@ -384,17 +397,19 @@ def test_no_call_of_the_engine_gets_more_than_the_cap():
 def test_a_pattern_that_is_slow_in_one_search_holds_nothing_longer_than_the_cap(monkeypatch, caplog):
     """While the engine searches, nothing else in the process runs.
 
-    Not the event loop that answers a heartbeat or a file action. The slow search is stopped at the
-    cap and the pattern is dropped; with the budget for its limit it holds everything for as long as
-    it needs, the better part of a second.
+    Not the event loop that answers a heartbeat or a file action. With the budget for its limit the
+    slow search holds everything for as long as it needs, the better part of a second; limited to
+    the cap it is stopped, the pattern is dropped with a warning, and the hold stays near the cap.
     """
     text = _text_of_words(2800)
     results = [_result(match.start(), match.end()) for match in re.finditer("Anna Meyer|Berlin", text)]
     settings = Settings(allow_patterns=(SLOW_IN_ONE_MATCH,))
+    assert config._time_budget(text) > 0.5
 
+    monkeypatch.setattr(config, "_ALLOW_PATTERN_PROBE", ())  # what the sample text refuses is not what is measured
     monkeypatch.setattr(config, "ALLOW_PATTERN_CALL_TIME_CAP", config._time_budget(text), raising=False)
     with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
-        assert filter_results(results, text, settings) == []  # the search ends: every detection is allow-listed
+        assert filter_results(results, text, settings) == results
     assert caplog.text == ""
     _, longest = Ticks().hold_during(lambda: filter_results(results, text, settings))
     assert longest >= 0.5
