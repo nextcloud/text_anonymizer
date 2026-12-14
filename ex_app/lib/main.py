@@ -452,9 +452,13 @@ def admin_settings_form() -> SettingsForm:
                 type=SettingsFieldType.TEXT,
                 default="",
                 description=(
-                    "Regular expressions, one per line; a detected entity whose text matches,"
-                    " or that sits inside a match, is kept as-is, for example public company"
-                    " names. Default: none."
+                    "Regular expressions, one per line; a detected entity is kept as-is when"
+                    " one of them matches its whole text, or when it sits inside a match of"
+                    " one, for example public company names. A pattern that matches only part"
+                    " of a longer name does not keep it: Paris keeps Paris, not Paris Hilton."
+                    " A pattern that is invalid, that can match nothing (such as (Inc\\.)? or"
+                    " .*) or that takes too long on a text is ignored; the ExApp log says which."
+                    " Default: none."
                 ),
                 placeholder="Nextcloud GmbH",
             ),

@@ -137,6 +137,20 @@ def test_allow_patterns_drop_invalid_lines_with_a_warning(caplog) -> None:
     assert "([unclosed" in caplog.text
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "Nextcloud GmbH",
+        r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}",
+        r"\+1 \(\d{3}\) \d{3}-\d{4}",
+        r"example\.(com|org)",
+        r"Apple Inc\.|Nextcloud GmbH",
+    ],
+)
+def test_allow_patterns_accept_ordinary_patterns(pattern) -> None:
+    assert tuple(parse_allow_patterns(pattern)) == ((pattern, parse_allow_patterns(pattern)[0][1]),)
+
+
 def _result(entity_type: str, start: int, end: int, score: float) -> RecognizerResult:
     return RecognizerResult(entity_type=entity_type, start=start, end=end, score=score)
 
