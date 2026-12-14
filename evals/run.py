@@ -19,18 +19,20 @@ weighted higher, the metric recommended for redaction). ``--threshold``, ``--ign
 configuration changes can be measured before they are deployed; until ``--threshold`` is
 given, no score threshold filters, exactly as in the app until the threshold is set.
 
-Usage: ``python evals/run.py [--dataset evals/dataset.jsonl] [--threshold 0.4] [--ignore URL,DATE]
-[--allow 'Nextcloud GmbH|Apple Inc\\.'] [--json out.json]``
+Usage: ``python evals/run.py [--dataset evals/dataset.jsonl] [--threshold 0.4] [--ignore URL,DATE_TIME]
+[--allow 'Nextcloud GmbH|Apple Inc\.'] [--json out.json]``
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 import time
 from collections import Counter
-from dataclasses import dataclass, replace
+from collections.abc import Iterator
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from presidio_analyzer import RecognizerResult
@@ -42,8 +44,8 @@ sys.path.insert(0, str(REPO_ROOT / "ex_app" / "lib"))
 
 # The public detect/redact API returns text without offsets, but a span-based benchmark needs the
 # entities of the app's own pipeline, analysis and overlap resolution included, as spans.
-from anonymizer import _analyze, _apply_settings, _get_engines, _resolve_overlaps  # noqa: E402
-from config import Settings, parse_allow_patterns, parse_ignored_entity_types  # noqa: E402
+from anonymizer import _analyze, _apply_settings, _get_engines, _resolve_kept  # noqa: E402
+from config import Settings, _parse_score_threshold, parse_allow_patterns, parse_ignored_entity_types  # noqa: E402
 
 DEFAULT_DATASET = Path(__file__).resolve().parent / "dataset.jsonl"
 OVERALL = "OVERALL"
@@ -51,8 +53,11 @@ OVERALL = "OVERALL"
 
 @dataclass(frozen=True)
 class Entity:
-    """One annotated or detected entity span; ``score`` is the confidence Presidio gives a detected
-    entity after the overlap resolution, ``None`` on an annotation."""
+    """One annotated or detected entity span.
+
+    ``score`` is the confidence Presidio gives a detected entity after the overlap resolution, ``None`` on an
+    annotation.
+    """
 
     type: str
     start: int
@@ -62,10 +67,15 @@ class Entity:
 
 @dataclass(frozen=True)
 class Sample:
-    """One dataset line: a text and its annotated ground-truth entities."""
+    """One dataset line: a text and its annotated ground-truth entities.
+
+    ``line`` is the number of the line in the dataset file, ``None`` for a sample made without a file; it takes
+    no part in the equality of two samples.
+    """
 
     text: str
     truth: tuple[Entity, ...]
+    line: int | None = field(default=None, compare=False)
 
 
 @dataclass
@@ -94,14 +104,14 @@ def load_dataset(path: Path) -> list[Sample]:
                 record = json.loads(line)
             except json.JSONDecodeError as e:
                 raise ValueError(f"{path}:{line_no}: malformed record: {e}") from e
-            samples.append(_load_sample(record, f"{path}:{line_no}"))
+            samples.append(_load_sample(record, line_no, f"{path}:{line_no}"))
     if not samples:
         raise ValueError(f"{path}: no records found")
     return samples
 
 
-def _load_sample(record: object, where: str) -> Sample:
-    """One dataset record as a :class:`Sample`; a malformed one raises ``ValueError`` naming ``where``."""
+def _load_sample(record: object, line: int, where: str) -> Sample:
+    """One record of line ``line`` as a :class:`Sample`; a malformed one raises ``ValueError`` naming ``where``."""
     try:
         text, raw_entities = record["text"], record["entities"]
     except (KeyError, TypeError) as e:
@@ -118,12 +128,15 @@ def _load_sample(record: object, where: str) -> Sample:
         if entity.start < previous_end:
             raise ValueError(f"{where}: overlapping ground-truth spans at {entity.start}")
         previous_end = entity.end
-    return Sample(text=text, truth=tuple(sorted(entities, key=lambda e: e.start)))
+    return Sample(text=text, truth=tuple(sorted(entities, key=lambda e: e.start)), line=line)
 
 
 def _load_entity(entity: object, text: str, where: str) -> Entity:
-    """One annotated entity of a record, checked against ``text``: its type is a non-empty string, its offsets
-    are integers inside ``text``, and the slice between them is the ``text`` the entity names, if it names one."""
+    """One annotated entity of a record, checked against ``text``.
+
+    Its type is a non-empty string, its offsets are integers inside ``text``, and the slice between them is the
+    ``text`` the entity names, if it names one.
+    """
     if not isinstance(entity, dict):
         raise ValueError(f"{where}: must be an object, not {type(entity).__name__}")
     try:
@@ -144,19 +157,27 @@ def _load_entity(entity: object, text: str, where: str) -> Entity:
     return Entity(type=entity_type, start=start, end=end)
 
 
+class UnscorableText(ValueError):
+    """A text the benchmark cannot score by offsets: an entity's offsets do not address the text."""
+
+
 def _located_items(anonymizer: AnonymizerEngine, text: str, results: list[RecognizerResult]) -> list[OperatorResult]:
     """The entities the app keeps for ``text``, in the order of the text, each checked against its place.
 
-    Raises ``ValueError`` when an entity's offsets do not address ``text``: with the keep operators, Presidio
-    counts the offsets of every entity after two entities of different types that overlap partly from the text
-    it builds, which repeats the overlapping part, so such a text cannot be scored by offsets.
+    Raises :class:`UnscorableText` when an entity's offsets do not address ``text``: with the keep operators,
+    Presidio counts the offsets from the text it builds, which repeats the shared part of two entities that
+    overlap, so a text with such entities cannot be scored by offsets. The entity is named when the text at its
+    offsets reads other than its own; on a repetitive text every slice reads the same, and only the text the
+    keep operators rebuild, which differs from ``text``, tells then.
     """
-    items = sorted(_resolve_overlaps(anonymizer, text, results), key=lambda item: item.start)
+    kept = _resolve_kept(anonymizer, text, results)
+    items = sorted(kept.items, key=lambda item: item.start)
     shifted = next((item for item in items if text[item.start : item.end] != item.text), None)
     if shifted is not None:
-        raise ValueError(
-            f"cannot score a text where entities of different types overlap partly: "
-            f"the offsets of {shifted.entity_type} {shifted.text!r} do not address the text {text!r}"
+        raise UnscorableText(f"the offsets of {shifted.entity_type} {shifted.text!r} do not address the text")
+    if kept.text != text:
+        raise UnscorableText(
+            "the text rebuilt with the keep operators differs from the input, so the offsets do not address the text"
         )
     return items
 
@@ -196,11 +217,13 @@ def match_exact(detected: list[Entity], truth: list[Entity]) -> tuple[list[Entit
     return matched, missed
 
 
-def match_partial(detected: list[Entity], truth: list[Entity]) -> tuple[list[Entity], list[Entity]]:
-    """Greedy one-to-one matching by span overlap; returns (matched detections, missed truths).
+def _pair_by_overlap(detected: list[Entity], truth: list[Entity]) -> list[tuple[int, int]]:
+    """Pair detections with truths by span overlap, as many pairs as the spans allow; returns their indexes.
 
-    A detection and a truth match when they share an entity type and their spans overlap;
-    candidate pairs are consumed largest overlap first, so the closest pair wins.
+    A detection and a truth can pair when they share an entity type and their spans overlap. An unpaired
+    detection is given a truth by an augmenting path: it takes a truth, and the detection that held it takes
+    another, in turn, until one is free. The pairs are tried by the largest overlap first. Which of the largest
+    pairings comes out changes no count, as every pair is of one type.
     """
     candidates = sorted(
         (
@@ -212,15 +235,62 @@ def match_partial(detected: list[Entity], truth: list[Entity]) -> tuple[list[Ent
         for j, t in enumerate(truth)
         if d.type == t.type and min(d.end, t.end) > max(d.start, t.start)
     )
-    used_detected: set[int] = set()
-    used_truth: set[int] = set()
+    choices: list[list[int]] = [[] for _ in detected]
     for _, i, j in candidates:
-        if i in used_detected or j in used_truth:
-            continue
-        used_detected.add(i)
-        used_truth.add(j)
-    matched = [detected[i] for i in sorted(used_detected)]
-    missed = [truth[j] for j in range(len(truth)) if j not in used_truth]
+        choices[i].append(j)
+    holder_of: dict[int, int] = {}  # a truth and the detection holding it
+    held: list[int | None] = [None] * len(detected)  # a detection and the truth it holds
+    attempted: set[int] = set()
+    # The truths a failed attempt reached lead nowhere until a pairing changes.
+    dead_ends: set[int] = set()
+    for _, i, _ in candidates:
+        if held[i] is None and i not in attempted:
+            attempted.add(i)
+            _augment(i, choices, holder_of, held, dead_ends)
+    return [(i, j) for i, j in enumerate(held) if j is not None]
+
+
+def _augment(
+    root: int, choices: list[list[int]], holder_of: dict[int, int], held: list[int | None], dead_ends: set[int]
+) -> None:
+    """Give the unpaired detection ``root`` a truth, moving the detections in its way to other truths.
+
+    The search is iterative: the chain of moves can be longer than the recursion limit. When no truth is free,
+    the truths the attempt reached are added to ``dead_ends`` until a pairing changes: as long as none does,
+    they lead nowhere for any detection.
+    """
+    via: dict[int, int] = {}  # a truth and the detection that reached it in this attempt
+    stack = [root]
+    while stack:
+        i = stack.pop()
+        for j in choices[i]:
+            if j in via or j in dead_ends:
+                continue
+            via[j] = i
+            if j not in holder_of:
+                while True:
+                    displaced = held[i]
+                    held[i], holder_of[j] = j, i
+                    if displaced is None:
+                        dead_ends.clear()
+                        return
+                    j, i = displaced, via[displaced]
+            stack.append(holder_of[j])
+    dead_ends.update(via)
+
+
+def match_partial(detected: list[Entity], truth: list[Entity]) -> tuple[list[Entity], list[Entity]]:
+    """Match detections with truths by span overlap, as many pairs as the spans allow; returns (matched, missed).
+
+    A detection and a truth match when they share an entity type and their spans overlap, and each span is in
+    one pair at the most. The pairing is of the largest size, so no count depends on the order the pairs are
+    made in: a detection never takes a truth that another detection alone could match while a truth only it
+    could match stays free.
+    """
+    pairs = _pair_by_overlap(detected, truth)
+    paired = {j for _, j in pairs}
+    matched = [detected[i] for i, _ in pairs]
+    missed = [truth[j] for j in range(len(truth)) if j not in paired]
     return matched, missed
 
 
@@ -289,8 +359,11 @@ def _record_examples(
     *,
     room: int,
 ) -> None:
-    """Add the first ``room`` of ``entities`` to the ``category`` examples of ``entity_type``, each in its
-    context and with its score when it has one; nothing when ``room`` is not positive."""
+    """Add the first ``room`` of ``entities`` to the ``category`` examples of ``entity_type``.
+
+    Each is added in its context and with its score when it has one; nothing is added when ``room`` is not
+    positive.
+    """
     if room > 0:
         examples[category].setdefault(entity_type, []).extend(
             _context(text, e) + (f" (score {e.score:.2f})" if e.score is not None else "") for e in entities[:room]
@@ -327,42 +400,66 @@ def _format_row(label: str, counts: Counts) -> str:
 
 
 def run(samples: list[Sample], settings: Settings, example_limit: int) -> dict:
-    """Detect every sample and aggregate the metric tables and mismatch examples."""
+    """Detect every sample and aggregate the metric tables and mismatch examples.
+
+    A sample that cannot be scored is left out of the counts and returned in ``"skipped"`` with the reason;
+    every other error of the detection ends the run.
+    """
     by_exact: dict[str, Counts] = {OVERALL: Counts()}
     by_partial: dict[str, Counts] = {OVERALL: Counts()}
     examples: dict[str, dict[str, list[str]]] = {"missed (FN)": {}, "spurious (FP)": {}}
+    skipped: list[tuple[Sample, str]] = []
     started = time.perf_counter()
     for sample in samples:
-        detected = detect(sample.text, settings)
+        try:
+            detected = detect(sample.text, settings)
+        except UnscorableText as e:
+            skipped.append((sample, str(e)))
+            continue
         accumulate(by_exact, match_exact, detected, list(sample.truth), sample, examples, example_limit)
         accumulate(by_partial, match_partial, detected, list(sample.truth), sample, examples, example_limit)
     return {
         "by_exact": by_exact,
         "by_partial": by_partial,
         "examples": examples,
+        "skipped": skipped,
         "analysis_seconds": time.perf_counter() - started,
     }
 
 
 def build_settings(args: argparse.Namespace) -> Settings:
-    """Resolve CLI flags into Settings through the same parsers the config module uses."""
+    """Resolve CLI flags into Settings through the same parsers the config module uses.
+
+    A threshold outside 0.0 to 1.0 and an ``--allow`` that holds no valid pattern are errors: the last would
+    measure no allow list at all.
+    """
     settings = Settings()
     if args.threshold is not None:
-        if not 0.0 <= args.threshold <= 1.0:
+        threshold = _parse_score_threshold(args.threshold)
+        if threshold is None:
             raise ValueError("--threshold must be between 0.0 and 1.0")
-        settings = replace(settings, score_threshold=args.threshold)
+        settings = replace(settings, score_threshold=threshold)
     if args.ignore is not None:
         settings = replace(settings, ignored_entity_types=parse_ignored_entity_types(args.ignore))
     if args.allow is not None:
-        settings = replace(settings, allow_patterns=tuple(s for s, _ in parse_allow_patterns(args.allow)))
+        patterns = tuple(s for s, _ in parse_allow_patterns(args.allow))
+        if not patterns:
+            raise ValueError("--allow holds no valid pattern")
+        settings = replace(settings, allow_patterns=patterns)
     return settings
 
 
 def dump_json(path: Path, dataset: Path, samples: list[Sample], settings: Settings, result: dict) -> None:
-    """Write the machine-readable report, for CI regression gates and trend tracking."""
+    """Write the machine-readable report, for CI regression gates and trend tracking.
+
+    ``skipped`` holds the lines of the dataset that were not scored, ``scored`` the number of texts the counts
+    are over.
+    """
     payload = {
         "dataset": str(dataset),
         "samples": len(samples),
+        "scored": len(samples) - len(result["skipped"]),
+        "skipped": [sample.line for sample, _ in result["skipped"]],
         "settings": {
             "score_threshold": settings.score_threshold,
             "ignored_entity_types": sorted(settings.ignored_entity_types),
@@ -381,33 +478,94 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET, help="JSONL dataset path")
     parser.add_argument(
         "--threshold",
-        type=float,
         default=None,
         help="confidence threshold; no score threshold applies until one is given (the settings form suggests 0.5)",
     )
-    parser.add_argument("--ignore", default=None, help="comma-separated entity types to ignore, e.g. URL,DATE")
+    parser.add_argument("--ignore", default=None, help="comma-separated entity types to ignore, e.g. URL,DATE_TIME")
     parser.add_argument("--allow", default=None, help="newline-separated regex; matches are never redacted")
     parser.add_argument("--examples", type=int, default=3, help="mismatch examples per type (default 3)")
     parser.add_argument("--json", type=Path, default=None, help="write the full result as JSON here")
     return parser.parse_args(argv)
 
 
+def _check_writable(path: Path | None) -> None:
+    """Open ``path`` for appending and close it again, when a path is given.
+
+    The open fails where the write of the report at the end would, on a missing directory, a directory as the
+    path or a missing permission, so a report path that cannot be used is an error before the analysis runs.
+    An earlier report at the path is left as it is until the new one is written.
+    """
+    if path is not None:
+        with path.open("a", encoding="utf-8"):
+            pass
+
+
+@contextlib.contextmanager
+def _created_file_removed(path: Path | None) -> Iterator[None]:
+    """Remove ``path`` when the block raises and no file was there before it.
+
+    The check of a report path creates the file; a run that then does not end well, an interrupt included,
+    leaves nothing behind, while a report that was there before stays.
+    """
+    existed = path is not None and path.exists()
+    try:
+        yield
+    except BaseException:
+        if not existed and path is not None:
+            path.unlink(missing_ok=True)
+        raise
+
+
 def main(argv: list[str] | None = None) -> int:
+    """Run the benchmark on ``argv``.
+
+    The exit code is 0 when every text was scored, 3 when some were skipped and 2 when the run could not be
+    made: a dataset or a report path that cannot be used, a flag that cannot be used, or no text that could be
+    scored. A run that does not write its report leaves no report file behind.
+    """
     args = parse_args(argv)
     try:
-        settings = build_settings(args)
-        samples = load_dataset(args.dataset)
-        print("Loading the analyzer (the spaCy model load takes a few seconds)...")
-        engine_started = time.perf_counter()
-        _get_engines()
-        engine_seconds = time.perf_counter() - engine_started
-        result = run(samples, settings, max(0, args.examples))
-    except ValueError as e:
+        with _created_file_removed(args.json):
+            return _report(args)
+    except (ValueError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+
+
+def _warn_skipped(dataset: Path, skipped: list[tuple[Sample, str]]) -> None:
+    """Name every skipped record on stderr: its line in ``dataset`` and the reason.
+
+    stdout is flushed first: piped, it is written by blocks, and the tables it holds would land in a merged
+    log after the warnings.
+    """
+    sys.stdout.flush()
+    for sample, reason in skipped:
+        print(f"warning: {dataset}:{sample.line}: skipped: {reason}", file=sys.stderr)
+
+
+def _report(args: argparse.Namespace) -> int:
+    """Run the benchmark on the parsed arguments and print it, with the report file when one is asked for."""
+    settings = build_settings(args)
+    samples = load_dataset(args.dataset)
+    _check_writable(args.json)
+    print("Loading the analyzer (the spaCy model load takes a few seconds)...")
+    engine_started = time.perf_counter()
+    _get_engines()
+    engine_seconds = time.perf_counter() - engine_started
+    result = run(samples, settings, max(0, args.examples))
+    skipped = result["skipped"]
+    if len(skipped) == len(samples):
+        _warn_skipped(args.dataset, skipped)
+        raise ValueError(f"none of the {len(samples)} texts could be scored")
     truth_total = sum(len(sample.truth) for sample in samples)
+    skipped_truth = sum(len(sample.truth) for sample, _ in skipped)
     print()
     print(f"Dataset: {args.dataset} ({len(samples)} texts, {truth_total} annotated entities)")
+    if skipped:
+        print(
+            f"Skipped: {len(skipped)} of {len(samples)} texts; the tables cover {len(samples) - len(skipped)} texts"
+            f" and {truth_total - skipped_truth} of the {truth_total} annotated entities"
+        )
     print(
         f"Settings: threshold={settings.score_threshold}"
         f" ignored={','.join(sorted(settings.ignored_entity_types)) or '-'}"
@@ -430,7 +588,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         dump_json(args.json, args.dataset, samples, settings, result)
         print(f"\nJSON report written to {args.json}")
-    return 0
+    _warn_skipped(args.dataset, skipped)
+    return 3 if skipped else 0
 
 
 if __name__ == "__main__":

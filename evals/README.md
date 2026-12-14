@@ -33,14 +33,37 @@ calls it). The entities left are compared with the annotations:
   recognized inside an e-mail address. It is still redacted, as part of the longer
   entity, but an annotation of it counts as a miss of its type.
 - Entities of one type that intersect, or that only a space separates, become one span.
+- The partial matching pairs as many detections with annotations as the spans
+  allow: a detection never takes an annotation that another detection alone
+  could match.
 - The settings apply before the resolution: ignoring a type or raising the threshold
   brings back the entities that a dropped one contained.
 
 Every occurrence counts, while the detect task lists a value that occurs twice once.
 The score shown with a false positive is the confidence Presidio gives the entity after
 the resolution; a threshold applies to the analyzer's results before it. The texts are
-analyzed as English, as the tasks do. A text where two entities of different types
-overlap partly is refused: Presidio then reports offsets that do not address the text.
+analyzed as English, as the tasks do.
+
+A text where two of the entities the resolution keeps overlap cannot be scored: Presidio
+then reports offsets that do not address the text. Such a text is skipped. A warning
+names its line in the dataset and the entity whose offsets are wrong, or, when every
+entity's text happens to read the same at its wrong offsets as on a repetitive text, that
+the text rebuilt with the keep operators differs from the input. The summary says how
+many texts were skipped and what the tables cover, and the JSON report holds their
+lines in `skipped` and the number of scored texts in `scored`. The shipped dataset has
+no such text.
+
+## Exit codes
+
+| code | meaning |
+|---|---|
+| 0 | every text of the dataset was scored |
+| 2 | the run could not be made: an unusable dataset or report path, a malformed record, a flag that cannot be used (a threshold outside 0.0 to 1.0, an `--allow` without a valid pattern), no text that could be scored |
+| 3 | some texts were skipped; the tables and the JSON report are still written |
+
+The 3 makes a run in CI fail when a text is skipped, so that the counts are not read as
+numbers over a smaller dataset unnoticed (`make eval` then ends with an `Error 3` line).
+A script that accepts skips tests the exit code: `python evals/run.py || [ $? -eq 3 ]`.
 
 ## Dataset format
 
