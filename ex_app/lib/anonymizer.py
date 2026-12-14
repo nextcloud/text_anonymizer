@@ -16,6 +16,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterator
+from itertools import chain
 from pathlib import Path
 
 from config import Settings, filter_results
@@ -494,10 +495,12 @@ def _analyze_chunks(
     language: str,
     on_progress: ProgressCallback | None,
     foreign_identifiers: bool = False,
-) -> Iterator[tuple[int, int, list[RecognizerResult]]]:
-    """Yield ``(start, end, results)`` for each chunk ``text[start:end]``, the results positioned in the chunk.
+) -> Iterator[tuple[int, int, list[RecognizerResult], dict[str, list[RecognizerResult]]]]:
+    """Yield ``(start, end, results, foreign_results)`` for each chunk ``text[start:end]``.
 
-    Calls ``on_progress`` with the percentage of the text analyzed after each chunk.
+    The results of the text's language and the uncompared candidates per other language are
+    positioned in the chunk. Calls ``on_progress`` with the percentage of the text analyzed after
+    each chunk.
     """
     language = _resolve_language(language, analyzer.supported_languages)
     foreign = _foreign_passes(analyzer, language) if foreign_identifiers else {}
@@ -506,10 +509,10 @@ def _analyze_chunks(
         chunk = text[start:end]
         artifacts = analyzer.nlp_engine.process_text(chunk, language)
         results = analyzer.analyze(text=chunk, language=language, nlp_artifacts=artifacts)
-        results = _add_foreign_results(analyzer, chunk, artifacts, foreign, results)
+        candidates = _foreign_results(analyzer, chunk, artifacts, foreign) if foreign else {}
         if on_progress:
             on_progress(i / len(bounds) * 100)
-        yield start, end, results
+        yield start, end, results, candidates
 
 
 def detect_language(text: str, supported: list[str]) -> str | None:
@@ -551,42 +554,64 @@ def _foreign_passes(analyzer: AnalyzerEngine, language: str) -> dict[str, tuple[
     return passes
 
 
-def _add_foreign_results(
+def _foreign_results(
     analyzer: AnalyzerEngine,
     chunk: str,
     artifacts: NlpArtifacts,
     foreign: dict[str, tuple[list[str], bool]],
-    found: list[RecognizerResult],
-) -> list[RecognizerResult]:
-    """Add the identifiers of the other languages over what the text's language found.
+) -> dict[str, list[RecognizerResult]]:
+    """Run the passes of the other languages on ``chunk`` and return their candidates per language."""
+    # A recognizer that needs a model gets no artifacts here, and Presidio runs the model of its own
+    # language.
+    return {
+        other: analyzer.analyze(
+            text=chunk,
+            language=other,
+            entities=entities,
+            score_threshold=FOREIGN_MIN_SCORE,
+            nlp_artifacts=artifacts if patterns_only else None,
+        )
+        for other, (entities, patterns_only) in foreign.items()
+    }
 
-    A result of another language is kept unless the text's language found an intersecting span at least as
-    confidently.
+
+def _kept_foreign_results(
+    found: list[RecognizerResult],
+    candidates: dict[str, list[RecognizerResult]],
+) -> dict[str, list[RecognizerResult]]:
+    """Per other language, the identifiers that stay over the kept results of the text's language.
+
+    A result of another language is kept unless an intersecting span was found already, by the text's language
+    or by a language before it, at least as confidently. ``found`` and the candidates lie in one chunk, so a
+    candidate meets only what lies there.
     """
-    results = list(found)
-    for other, (entities, patterns_only) in foreign.items():
-        # A recognizer that needs a model gets no artifacts here, and Presidio runs the model of its own
-        # language.
-        results += [
+    kept: dict[str, list[RecognizerResult]] = {}
+    known = list(found)
+    for other, other_results in candidates.items():
+        kept[other] = [
             result
-            for result in analyzer.analyze(
-                text=chunk,
-                language=other,
-                entities=entities,
-                score_threshold=FOREIGN_MIN_SCORE,
-                nlp_artifacts=artifacts if patterns_only else None,
-            )
-            if all(result.score > own.score for own in results if result.intersects(own))
+            for result in other_results
+            if all(result.score > own.score for own in known if result.intersects(own))
         ]
+        known.extend(kept[other])
+    return kept
+
+
+def _shift_results(results: list[RecognizerResult], offset: int) -> list[RecognizerResult]:
+    """Shift every result's start and end by ``offset`` and return the list."""
+    for result in results:
+        result.start += offset
+        result.end += offset
     return results
 
 
-def _analyze(
+def _analyze(  # pylint: disable=too-many-positional-arguments
     analyzer: AnalyzerEngine,
     text: str,
     language: str,
     on_progress: ProgressCallback | None,
     foreign_identifiers: bool = False,
+    settings: Settings | None = None,
 ) -> list[RecognizerResult]:
     """Analyze ``text`` chunk by chunk, returning the results with their positions in the whole text.
 
@@ -594,15 +619,59 @@ def _analyze(
     unsupported language falls back to English instead of failing the task. With
     ``foreign_identifiers``, every other supported language adds the identifiers that only its
     recognizers know, from ``FOREIGN_MIN_SCORE`` on, except over a span that the text's own language
-    found at least as confidently. They are patterns, which run on the artifacts of the text's
-    language, so no model of another language runs.
+    found, among those ``settings`` keep, at least as confidently. They are patterns, which run on
+    the artifacts of the text's language, so no model of another language runs.
+
+    Given ``settings``, they are applied once, to the whole text, over the results of the text's
+    language together with the candidates of the other languages, and what they keep is compared
+    chunk by chunk: the returned results are final, the kept identifiers of the other languages
+    included. Without ``settings``, the results are raw and the caller filters them.
     """
-    results = []
-    for start, _, chunk_results in _analyze_chunks(analyzer, text, language, on_progress, foreign_identifiers):
-        for result in chunk_results:
-            result.start += start
-            result.end += start
-        results.extend(chunk_results)
+    chunks: list[tuple[list[RecognizerResult], dict[str, list[RecognizerResult]]]] = []
+    for start, _, chunk_results, chunk_foreign in _analyze_chunks(
+        analyzer, text, language, on_progress, foreign_identifiers
+    ):
+        chunks.append(
+            (
+                _shift_results(chunk_results, start),
+                {other: _shift_results(other_results, start) for other, other_results in chunk_foreign.items()},
+            )
+        )
+    everything = [result for own, foreign in chunks for result in chain(own, *foreign.values())]
+    kept = set(map(id, _apply_settings(everything, settings)))
+    return _settled_results(chunks, kept)
+
+
+def _among(results: list[RecognizerResult], kept: set[int]) -> list[RecognizerResult]:
+    """The results of ``results`` that are among ``kept``, by identity.
+
+    ``kept`` holds the identities of the results the settings kept. The filter builds new lists and returns the
+    very objects it was given, so identity tells a kept result from a dropped one.
+    """
+    return [result for result in results if id(result) in kept]
+
+
+def _settled_results(
+    chunks: list[tuple[list[RecognizerResult], dict[str, list[RecognizerResult]]]],
+    kept: set[int],
+) -> list[RecognizerResult]:
+    """Return what remains of ``chunks`` once the candidates are compared.
+
+    Each chunk holds the results of the text's language and the candidates per other language, positioned in the
+    whole text; only those among ``kept`` remain. A candidate that remains is compared within its own chunk only.
+    Chunks do not overlap, so it meets exactly what it would meet over the whole text. The results of the text's
+    language come first, then each language's kept identifiers.
+    """
+    results: list[RecognizerResult] = []
+    added: dict[str, list[RecognizerResult]] = {}
+    for own, foreign in chunks:
+        kept_own = _among(own, kept)
+        results.extend(kept_own)
+        kept_foreign = {other: _among(candidates, kept) for other, candidates in foreign.items()}
+        for other, stayed in _kept_foreign_results(kept_own, kept_foreign).items():
+            added.setdefault(other, []).extend(stayed)
+    for stayed in added.values():
+        results.extend(stayed)
     return results
 
 
@@ -670,7 +739,7 @@ def contains_pii(
     chunks after the first one holding a counted entity are not analyzed, and the progress is reported as complete.
     """
     analyzer, anonymizer = _get_engines()
-    for start, end, chunk_results in _analyze_chunks(analyzer, text, language, on_progress):
+    for start, end, chunk_results, _ in _analyze_chunks(analyzer, text, language, on_progress):
         chunk = text[start:end]
         kept = _apply_settings(chunk_results, settings)
         items = _resolve_overlaps(anonymizer, chunk, _drop_outscored_urls(kept))
@@ -739,10 +808,12 @@ def redact_text(
 
     ``language=None`` takes the language of the text itself, for a text that comes without one.
     With ``foreign_identifiers``, the identifiers of the other supported languages are replaced
-    as well.
+    as well. The analysis applies ``settings`` itself, once and to the whole text, over the entities
+    of the text's language and the identifiers of the other languages alike, so what they suppress
+    is left out here whatever the language that found it.
     """
     analyzer, anonymizer = _get_engines()
     if language is None:
         language = detect_language(text, analyzer.supported_languages) or "en"
-    results = _apply_settings(_analyze(analyzer, text, language, on_progress, foreign_identifiers), settings)
+    results = _analyze(analyzer, text, language, on_progress, foreign_identifiers, settings)
     return anonymizer.anonymize(text=text, analyzer_results=results).text

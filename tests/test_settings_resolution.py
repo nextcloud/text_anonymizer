@@ -16,6 +16,7 @@ import config
 import main
 from config import (
     ADMIN_CONFIG_KEYS,
+    ENV_IGNORED_ENTITY_TYPES,
     ENV_SCORE_THRESHOLD,
     Settings,
 )
@@ -91,9 +92,9 @@ def test_a_warning_about_the_environment_is_logged_once_not_on_every_task(monkey
 @pytest.mark.parametrize("resolve", [resolve_task, resolve_action], ids=["task", "action"])
 def test_admin_values_are_layered_over_the_environment(resolve, monkeypatch):
     monkeypatch.setenv(ENV_SCORE_THRESHOLD, "0.7")
-    nc = make_nc({ENV_SCORE_THRESHOLD: "0.3"})
+    nc = make_nc({ENV_SCORE_THRESHOLD: "0.3", ENV_IGNORED_ENTITY_TYPES: "URL"})
     assert resolve(nc) == Settings(
-        score_threshold=0.3
+        score_threshold=0.3, ignored_entity_types=frozenset({"URL"})
     )
     assert len(nc.calls) == 1
 
@@ -126,11 +127,23 @@ def test_the_task_and_the_file_action_share_one_layering(resolve, monkeypatch):
     assert seen == [["0.3"]]
 
 
+@pytest.mark.parametrize("value", [",", " , ,"])
+def test_only_commas_as_admin_ignored_types_keep_the_environment_ignored_types(monkeypatch, caplog, value):
+    monkeypatch.setenv(ENV_IGNORED_ENTITY_TYPES, "URL,DATE_TIME")
+    expected = Settings(ignored_entity_types=frozenset({"URL", "DATE_TIME"}))
+    nc = make_nc({ENV_IGNORED_ENTITY_TYPES: value})
+    with caplog.at_level(logging.WARNING, logger="text_anonymizer.config"):
+        assert resolve_task(nc) == expected
+        assert resolve_action(nc) == expected
+    assert f"Ignoring admin value for {ENV_IGNORED_ENTITY_TYPES}: {value.strip()!r}" in caplog.text
+
+
 def test_a_blank_admin_value_keeps_the_environment_value_without_a_warning(monkeypatch, caplog):
     """Blank is not set: the environment value stays and nothing is logged."""
     monkeypatch.setenv(ENV_SCORE_THRESHOLD, "0.7")
-    expected = Settings(score_threshold=0.7)
-    nc = make_nc({ENV_SCORE_THRESHOLD: "   "})
+    monkeypatch.setenv(ENV_IGNORED_ENTITY_TYPES, "URL")
+    expected = Settings(score_threshold=0.7, ignored_entity_types=frozenset({"URL"}))
+    nc = make_nc({ENV_SCORE_THRESHOLD: "   ", ENV_IGNORED_ENTITY_TYPES: " "})
     with caplog.at_level(logging.WARNING, logger="text_anonymizer.config"):
         assert resolve_task(nc) == expected
         assert resolve_action(nc) == expected
@@ -160,4 +173,9 @@ def test_the_caches_start_empty_whatever_ran_before():
     A test that sets an environment variable or saves an admin value in one test leaves nothing for the next one.
     """
     assert main._env_settings.cache_info().currsize == 0
-    assert config._admin_threshold.cache_info().currsize == 0
+    caches = (
+        config._admin_threshold,
+        config._admin_ignored_types,
+    )
+    for cached in caches:
+        assert cached.cache_info().currsize == 0, cached.__name__
