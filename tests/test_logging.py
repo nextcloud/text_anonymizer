@@ -204,6 +204,8 @@ def test_lifespan_flushes_the_logs_after_the_worker_ended(monkeypatch):
     monkeypatch.setattr(main, "flush_logs", lambda sender: events.append("flushed" if sender is listener else "other"))
     monkeypatch.setattr(main, "set_handlers", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(main, "NextcloudApp", lambda: SimpleNamespace(enabled_state=True))
+    # The thread of the init is not under test here: unpatched, it outlives the test and dies in the stub.
+    monkeypatch.setattr(main, "resume_init", lambda nc: None)
     monkeypatch.setattr(main, "SHUTDOWN", threading.Event())
 
     async def worker():
@@ -231,6 +233,8 @@ def test_lifespan_flushes_the_logs_also_when_the_worker_raises(monkeypatch):
     monkeypatch.setattr(main, "flush_logs", lambda sender: events.append("flushed" if sender is listener else "other"))
     monkeypatch.setattr(main, "set_handlers", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(main, "NextcloudApp", lambda: SimpleNamespace(enabled_state=True))
+    # The thread of the init is not under test here: unpatched, it outlives the test and dies in the stub.
+    monkeypatch.setattr(main, "resume_init", lambda nc: None)
     monkeypatch.setattr(main, "SHUTDOWN", threading.Event())
 
     async def worker():
