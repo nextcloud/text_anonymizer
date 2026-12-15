@@ -638,7 +638,7 @@ def _analyze(  # pylint: disable=too-many-positional-arguments
             )
         )
     everything = [result for own, foreign in chunks for result in chain(own, *foreign.values())]
-    kept = set(map(id, _apply_settings(everything, settings)))
+    kept = set(map(id, _apply_settings(everything, text, settings)))
     return _settled_results(chunks, kept)
 
 
@@ -702,13 +702,15 @@ def _drop_outscored_urls(results: list[RecognizerResult]) -> list[RecognizerResu
     ]
 
 
-def _apply_settings(results: list[RecognizerResult], settings: Settings | None) -> list[RecognizerResult]:
+def _apply_settings(
+    results: list[RecognizerResult], text: str, settings: Settings | None
+) -> list[RecognizerResult]:
     """Filter raw analyzer results by ``settings``; ``None`` or the built-in defaults leave
     the results untouched, so an unconfigured deployment runs the same unfiltered analysis
     with or without the settings layer."""
     if settings is None or settings == Settings():
         return results
-    return filter_results(results, settings)
+    return filter_results(results, text, settings)
 
 
 def detect_pii(
@@ -720,7 +722,7 @@ def detect_pii(
     redacted. Returns an empty string if no PII was found.
     """
     analyzer, anonymizer = _get_engines()
-    results = _apply_settings(_analyze(analyzer, text, language, on_progress), settings)
+    results = _apply_settings(_analyze(analyzer, text, language, on_progress), text, settings)
     items = _resolve_overlaps(anonymizer, text, results)
     entities = dict.fromkeys((item.entity_type, item.text) for item in sorted(items, key=lambda item: item.start))
     return "\n".join(f"{entity_type}: {value}" for entity_type, value in entities)
@@ -741,7 +743,7 @@ def contains_pii(
     analyzer, anonymizer = _get_engines()
     for start, end, chunk_results, _ in _analyze_chunks(analyzer, text, language, on_progress):
         chunk = text[start:end]
-        kept = _apply_settings(chunk_results, settings)
+        kept = _apply_settings(chunk_results, chunk, settings)
         items = _resolve_overlaps(anonymizer, chunk, _drop_outscored_urls(kept))
         if any(item.entity_type not in NON_IDENTIFYING_TYPES for item in items):
             # The chunks after this one are left out; the last chunk has reported 100 already.
@@ -766,7 +768,7 @@ def pseudonymize_text(
     suppress stays in the text and out of the mapping.
     """
     analyzer, anonymizer = _get_engines()
-    results = _apply_settings(_analyze(analyzer, text, language, on_progress), settings)
+    results = _apply_settings(_analyze(analyzer, text, language, on_progress), text, settings)
     items = _resolve_overlaps(anonymizer, text, results)
     # Every bracketed token of the text, so it holds each placeholder the text already has.
     taken = set(re.findall(r"<[^<>]*>", text))

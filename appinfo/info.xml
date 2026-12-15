@@ -21,8 +21,7 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 - **Redact text files**: a "Redact text" action in Files that saves a redacted copy next to the original text file, which is left unchanged.
 - **Pseudonymize text files**: a "Pseudonymize text" action in Files that does the same as the reversible mode of the redact task for a file: it saves a pseudonymized copy next to the original text file, with a JSON file holding the mapping from its placeholders to the original values.
 - **Redact all text files in a folder**: a "Redact all text files" action in Files that redacts every text file in the folder and its subfolders, saves a copy next to each original and reports the outcome in one notification. Beyond text files it takes structured text such as JSON, YAML, XML and shell scripts. Files larger than the size limit are skipped, by this action and by "Redact text".
-- **Configurable detection**: administrators can set a confidence threshold and ignore entity types under Administration
-  settings (ExApps Settings), with environment-variable fallbacks.
+- **Configurable detection**: administrators can set a confidence threshold, ignore entity types and allow-list patterns under Administration settings (ExApps Settings), with environment-variable fallbacks.
 - Detects names, email addresses, phone numbers, locations, dates, credit card numbers, IBANs, IP addresses, URLs and more.
 - Handles long texts and reports task progress.
 
@@ -76,6 +75,11 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 				<name>TEXT_ANONYMIZER_IGNORED_ENTITY_TYPES</name>
 				<display-name>Ignored entity types</display-name>
 				<description>Optional. Environment fallback for the admin setting of the same name (Administration settings, ExApps Settings). Comma-separated entity types that are never reported or redacted, for example URL,DATE_TIME. Default: none.</description>
+			</variable>
+			<variable>
+				<name>TEXT_ANONYMIZER_ALLOW_PATTERNS</name>
+				<display-name>Allow-list patterns</display-name>
+				<description>Optional. Environment fallback for the admin setting of the same name (Administration settings, ExApps Settings). Regular expressions, one per line, or joined with | on one line (the admin form takes one line: use | there, not commas). A detected entity is kept as-is when one of them matches its whole text, or when it sits inside a match of one, for example public company names. A pattern that matches only part of a longer name does not keep it. A pattern that is invalid, that stands for any text (it can match nothing, such as (Inc\.)? or .*, or it matches .+ or \w+, which match a short string the app tries it on), that would keep one of the made-up names, card numbers, IBANs, phone numbers, IP addresses or digit runs of six or more digits planted in the app's sample text (as [^\n]{8,}, \w{4,} or \d{6,} do), or that takes too long on a text is ignored with a warning in the ExApp log. A pattern names what is to be kept, not a whole kind of personal data. Default: none.</description>
 			</variable>
 		</environment-variables>
 		<routes>
