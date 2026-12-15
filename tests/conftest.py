@@ -38,6 +38,14 @@ def no_background_retry(monkeypatch, request):
 
 
 @pytest.fixture(autouse=True)
+def model_settled(monkeypatch):
+    """Give each test a model that no download holds back; an init or a start a test runs clears its own event."""
+    settled = main.threading.Event()
+    settled.set()
+    monkeypatch.setattr(main, "MODEL_SETTLED", settled)
+
+
+@pytest.fixture(autouse=True)
 def nothing_remembered():
     """Forget the environment settings, the compiled patterns and the parsed admin values before each test.
 

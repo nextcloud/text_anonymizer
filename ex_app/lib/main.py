@@ -182,10 +182,13 @@ INIT_RECEIVED = threading.Event()
 # nothing. ``_DOWNLOAD_RUNNING`` is read and written under the condition's lock only.
 _MODEL_DOWNLOAD = threading.Condition()
 _DOWNLOAD_RUNNING = False
+# Clear while the init or the start downloads the model; tasks and Files actions wait for it, not for spaCy.
+MODEL_SETTLED = threading.Event()
+MODEL_SETTLED.set()
 
 
 def download_model_task(nc: NextcloudApp) -> None:
-    """Download the GLiNER model while AppAPI initialises the app, so that no task waits for it.
+    """Download the GLiNER model while AppAPI initialises the app; tasks and Files actions wait for its end.
 
     A failed download does not fail the installation: texts are analyzed with the spaCy detection engine until
     the model is loaded. A task that finds a download of this process running waits for it and reports nothing.
@@ -201,6 +204,7 @@ def download_model_task(nc: NextcloudApp) -> None:
     finally:
         with _MODEL_DOWNLOAD:
             _DOWNLOAD_RUNNING = False
+            MODEL_SETTLED.set()
             _MODEL_DOWNLOAD.notify_all()
 
 
@@ -240,15 +244,15 @@ def resume_init(nc: NextcloudApp) -> None:
 
     AppAPI sends its init once, at the registration or the update, so a restart of the container during the
     download left the app at that progress for good. It marks an app enabled before it dispatches the init, so
-    the state is also set while the init of this process runs: then its own task reports the progress and the
-    final 100 %, and the enabled handler registers the task types and marks the app ready, so the start stands
-    back. A disabled or unregistered app does nothing. Otherwise the model is checked in the storage, which costs
-    no network when it is complete, and downloaded again when it is not; the progress goes to AppAPI as during
-    the init, and the final 100 % is what finishes an init that was cut short after the download; AppAPI ignores
-    it when the init was over already.
+    the state is also set while the init of this process runs: then its own task registers the task types, marks
+    the app ready and reports the progress and the final 100 %, so the start stands back. A disabled or
+    unregistered app does nothing. Otherwise the model is checked in the storage, which costs no network when it
+    is complete, and downloaded again when it is not; the progress goes to AppAPI as during the init, and the final
+    100 % is what finishes an init that was cut short after the download; AppAPI ignores it after a finished init.
     """
     if not enabled_state(nc) or INIT_RECEIVED.is_set():
         return
+    MODEL_SETTLED.clear()
     APP_ENABLED.set()
     try:
         download_model_task(nc)
@@ -256,10 +260,17 @@ def resume_init(nc: NextcloudApp) -> None:
         LOGGER.warning("The GLiNER model could not be made ready after the restart: %s", e, exc_info=True)
 
 
+def init_task(nc: NextcloudApp) -> None:
+    """Register the features, then download the model: AppAPI calls the enabled handler only at 100 %."""
+    enabled_handler(True, nc)
+    download_model_task(nc)
+
+
 @APP.post("/init")
 async def init(background_tasks: BackgroundTasks, nc: Annotated[NextcloudApp, Depends(nc_app)]):
     INIT_RECEIVED.set()
-    background_tasks.add_task(download_model_task, nc)
+    MODEL_SETTLED.clear()
+    background_tasks.add_task(init_task, nc)
     return JSONResponse(content={})
 
 DETECT_PII_TASK_TYPE = TaskType(
@@ -587,7 +598,7 @@ async def process_tasks() -> None:
     poll_interval = POLL_INTERVAL
     while not SHUTDOWN.is_set():
         TRIGGER.clear()
-        if not APP_ENABLED.is_set():
+        if not (APP_ENABLED.is_set() and MODEL_SETTLED.is_set()):
             await wait_for_trigger(POLL_INTERVAL)
             continue
         try:
@@ -884,6 +895,7 @@ def notify_actions_running(nc: NextcloudApp, files: list[ActionFileInfo]) -> Non
 
 
 def redact_files(user_id: str, files: list[ActionFileInfo]) -> None:
+    MODEL_SETTLED.wait()
     nc = NextcloudApp()
     nc.set_user(user_id)
     log_at_nextcloud_level(nc)  # the capabilities of the user are fetched by set_user; this costs no request
@@ -919,6 +931,7 @@ def process_files(
 
     A failed load of the GLiNER model, or its recovery, is reported to the Nextcloud log once the files are done.
     """
+    MODEL_SETTLED.wait()
     nc = NextcloudApp()
     nc.set_user(user_id)
     log_at_nextcloud_level(nc)  # the capabilities of the user are fetched by set_user; this costs no request
