@@ -120,15 +120,16 @@ def _load_sample(record: object, line: int, where: str) -> Sample:
         raise ValueError(f"{where}: text must be a string, not {type(text).__name__}")
     if not isinstance(raw_entities, list):
         raise ValueError(f"{where}: entities must be a list, not {type(raw_entities).__name__}")
-    entities = [
-        _load_entity(entity, text, f"{where}: entity {index}") for index, entity in enumerate(raw_entities)
-    ]
+    entities = sorted(
+        (_load_entity(entity, text, f"{where}: entity {index}") for index, entity in enumerate(raw_entities)),
+        key=lambda e: e.start,
+    )
     previous_end = -1
-    for entity in sorted(entities, key=lambda e: e.start):
+    for entity in entities:
         if entity.start < previous_end:
             raise ValueError(f"{where}: overlapping ground-truth spans at {entity.start}")
         previous_end = entity.end
-    return Sample(text=text, truth=tuple(sorted(entities, key=lambda e: e.start)), line=line)
+    return Sample(text=text, truth=tuple(entities), line=line)
 
 
 def _load_entity(entity: object, text: str, where: str) -> Entity:

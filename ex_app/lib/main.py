@@ -367,37 +367,27 @@ CONTAINS_PII_PROVIDER = TaskProcessingProvider(
 )
 
 
-def _task_language(task_input: dict[str, Any]) -> str:
-    """The optional language input, defaulting to English (the declared shape default)."""
-    return task_input.get("language") or "en"
+def _run_on_input(analysis: Callable[..., Any], task_input: dict[str, Any], on_progress, settings) -> Any:
+    """Run ``analysis`` on the task's text in its language, which defaults to English (the declared shape default)."""
+    return analysis(
+        task_input["input"], language=task_input.get("language") or "en", on_progress=on_progress, settings=settings
+    )
 
 
 def handle_detect_pii(task_input: dict[str, Any], on_progress=None, settings=None) -> dict[str, str]:
-    return {
-        "output": detect_pii(
-            task_input["input"], language=_task_language(task_input), on_progress=on_progress, settings=settings
-        )
-    }
+    return {"output": _run_on_input(detect_pii, task_input, on_progress, settings)}
 
 
 def handle_contains_pii(task_input: dict[str, Any], on_progress=None, settings=None) -> dict[str, str]:
-    found = contains_pii(
-        task_input["input"], language=_task_language(task_input), on_progress=on_progress, settings=settings
-    )
+    found = _run_on_input(contains_pii, task_input, on_progress, settings)
     return {"contains_pii": "true" if found else "false"}
 
 
 def handle_redact_pii(task_input: dict[str, Any], on_progress=None, settings=None) -> dict[str, str]:
     if task_input.get("mode", "simple") == "reversible":
-        output, mapping = pseudonymize_text(
-            task_input["input"], language=_task_language(task_input), on_progress=on_progress, settings=settings
-        )
+        output, mapping = _run_on_input(pseudonymize_text, task_input, on_progress, settings)
         return {"output": output, "mapping": json.dumps(mapping, ensure_ascii=False)}
-    return {
-        "output": redact_text(
-            task_input["input"], language=_task_language(task_input), on_progress=on_progress, settings=settings
-        )
-    }
+    return {"output": _run_on_input(redact_text, task_input, on_progress, settings)}
 
 
 TASK_PROCESSING_PROVIDERS = [
@@ -763,17 +753,17 @@ def _log_batch_progress(index: int, total: int, name: str, verb: str = "Redactin
 
 def redact_folder_action(nc: NextcloudApp, dir_info: ActionFileInfo) -> None:
     """Redact every text file under the folder recursively and notify the user with one summary."""
+    failure = f"Could not redact text files in {dir_info.name}"
     try:
         node = nc.files.by_id(dir_info.fileId)
         if node is None or not node.is_dir:
-            notify(nc, f"Could not redact text files in {dir_info.name}", "The folder could not be found.")
+            notify(nc, failure, "The folder could not be found.")
             return
         # The permissions of this folder are known here; a subfolder in which nothing can be created fails file by file.
         if not node.is_creatable:
             LOGGER.warning("Not redacting %s: no file can be created in this folder", node.user_path)
             nc.notifications.create(
-                f"Could not redact text files in {dir_info.name}",
-                "No file can be created in this folder, so no redacted copy can be written.",
+                failure, "No file can be created in this folder, so no redacted copy can be written."
             )
             return
         # A Files action has no task ID, so task progress cannot be reported through TaskProcessing;
@@ -787,7 +777,7 @@ def redact_folder_action(nc: NextcloudApp, dir_info: ActionFileInfo) -> None:
         notify_batch_summary(nc, report)
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to redact text files in {dir_info.fileId}: {e}")
-        notify(nc, f"Could not redact text files in {dir_info.name}", "An unexpected error occurred.")
+        notify(nc, failure, "An unexpected error occurred.")
 
 
 def pseudonymize_folder_action(nc: NextcloudApp, dir_info: ActionFileInfo) -> None:
@@ -976,7 +966,7 @@ def enabled_handler(enabled: bool, nc: NextcloudApp) -> str:
             APP_ENABLED.clear()
             for provider, _ in TASK_PROCESSING_PROVIDERS:
                 nc.providers.task_processing.unregister(provider.id)
-            for name, _, _, _, _ in FILES_ACTIONS:
+            for name, *_ in FILES_ACTIONS:
                 nc.ui.files_dropdown_menu.unregister(name)
             nc.ui.settings.unregister_form(ADMIN_SETTINGS_FORM_ID)
     except Exception as e:
