@@ -584,6 +584,47 @@ def test_process_task_reports_error(monkeypatch):
     )
 
 
+def test_process_tasks_fetches_nothing_while_the_model_downloads(monkeypatch, events):
+    """A task scheduled during the download of the model waits for its end, not for the spaCy fallback."""
+    nc = MagicMock()
+    nc.providers.task_processing.next_task = AsyncMock(return_value=None)
+    monkeypatch.setattr(main, "AsyncNextcloudApp", lambda: nc)
+    monkeypatch.setattr(main, "POLL_INTERVAL", 0.01)
+    main.APP_ENABLED.set()
+    main.MODEL_SETTLED.clear()
+
+    async def run():
+        worker = asyncio.create_task(main.process_tasks())
+        await asyncio.sleep(0.1)
+        assert nc.providers.task_processing.next_task.await_count == 0
+        main.MODEL_SETTLED.set()
+        await asyncio.sleep(0.1)
+        main.SHUTDOWN.set()
+        main.TRIGGER.set()
+        await worker
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+    assert nc.providers.task_processing.next_task.await_count >= 1
+
+
+def test_files_actions_wait_while_the_model_downloads(monkeypatch):
+    """A Files action asked during the download of the model runs once it is over."""
+    monkeypatch.setattr(main, "NextcloudApp", MagicMock)
+    handled = []
+    main.MODEL_SETTLED.clear()
+    action = threading.Thread(
+        target=main.process_files, args=("admin", [make_file_info(1)], lambda nc, info: handled.append(info.fileId))
+    )
+    action.start()
+    action.join(0.2)
+    assert handled == []
+
+    main.MODEL_SETTLED.set()
+    action.join(5)
+
+    assert handled == [1]
+
+
 def test_process_tasks_fetches_and_processes_until_shutdown(monkeypatch, events):
     nc = make_async_nc()
     task = {"id": 1, "type": "text_anonymizer:detect_pii", "input": {"input": "hello"}}

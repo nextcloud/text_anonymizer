@@ -203,6 +203,59 @@ def test_init_endpoint_answers_at_once_and_downloads_in_the_background(monkeypat
     assert len(background_tasks.tasks) == 1
 
 
+def test_the_init_registers_the_features_before_it_downloads(fresh_start, monkeypatch):
+    """Nextcloud accepts tasks and shows the Files actions while the model downloads; they wait for its end.
+
+    AppAPI counts the app as enabled from the init on but calls the enabled handler only at 100 %, after the
+    download: tasks answered 412 and the Files menus had no entry of the app until then.
+    """
+    steps = []
+
+    def enabled_handler(enabled, nc):
+        steps.append(("registered", enabled, main.MODEL_SETTLED.is_set()))
+        return ""
+
+    def download_model(on_progress):
+        steps.append(("downloading", main.MODEL_SETTLED.is_set()))
+
+    monkeypatch.setattr(main, "enabled_handler", enabled_handler)
+    monkeypatch.setattr(main, "download_model", download_model)
+    background_tasks = BackgroundTasks()
+    nc = FakeNC()
+
+    asyncio.run(main.init(background_tasks, nc))
+    assert not main.MODEL_SETTLED.is_set()
+    asyncio.run(background_tasks())
+
+    assert steps == [("registered", True, False), ("downloading", False)]
+    assert nc.status == [(100, "")]
+    assert main.MODEL_SETTLED.is_set()
+
+
+def test_the_model_is_settled_after_a_failed_download(monkeypatch):
+    """A download that fails releases the tasks and the Files actions too: they run on the spaCy fallback."""
+    main.MODEL_SETTLED.clear()
+
+    def download_model(on_progress):
+        raise OSError("the hub is unreachable")
+
+    monkeypatch.setattr(main, "download_model", download_model)
+    main.download_model_task(FakeNC())
+
+    assert main.MODEL_SETTLED.is_set()
+
+
+def test_a_start_holds_the_tasks_back_while_it_downloads(fresh_start, monkeypatch):
+    """The download of a resumed init holds the tasks back as the init's does."""
+    during = []
+    monkeypatch.setattr(main, "download_model", lambda on_progress: during.append(main.MODEL_SETTLED.is_set()))
+
+    main.resume_init(FakeNC(state=1))
+
+    assert during == [False]
+    assert main.MODEL_SETTLED.is_set()
+
+
 def test_the_start_of_the_app_hands_the_enabled_state_to_the_background(monkeypatch):
     """Whatever the state is, a start of the app hands it to a thread.
 
