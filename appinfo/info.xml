@@ -34,7 +34,7 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 - Tasks are processed one at a time on the CPU.
 	]]>
 	</description>
-	<version>0.1.0</version>
+	<version>0.2.0</version>
 	<licence>AGPL-3.0-or-later</licence>
 	<author mail="contact@edward.ly" homepage="https://edward.ly/">Edward Ly</author>
 	<namespace>TextAnonymizer</namespace>
