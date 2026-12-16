@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Folder-level batch redaction: recursive text file collection, size and MIME guards, per-file results."""
+"""The copies of the Files actions: batch redaction with its guards and results, and pseudonymized copies."""
 
 import functools
 import json
@@ -14,7 +14,8 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 
-from anonymizer import redact_text
+from anonymizer import pseudonymize_text, redact_text
+from config import Settings
 from nc_py_api import NextcloudApp, NextcloudException
 from nc_py_api.files import FsNode
 from niquests import RequestException
@@ -480,3 +481,73 @@ def redact_folder(
             else:
                 report.results.append(FileResult(node, STATUS_REDACTED, detail))
     return report
+
+
+def copy_paths(nc: NextcloudApp, user_path: str, kind: str, companions: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """Return free paths next to ``user_path`` for its ``kind`` copy and for the ``companions`` written beside it.
+
+    The copy is e.g. ``notes (redacted).txt`` or ``notes (pseudonymized).txt``; copying an existing copy such as
+    ``notes (redacted).txt`` yields ``notes (redacted 2).txt``. Each companion extends the copy's name, e.g.
+    ``.mapping.json`` names ``notes (pseudonymized).txt.mapping.json``, so a companion is recognized by its copy's
+    name. The number is the first that leaves the copy and every companion free.
+    """
+    directory, name = posixpath.split(user_path)
+    stem, ext = posixpath.splitext(name)
+    stem = re.sub(rf" \({re.escape(kind)}(?: \d+)?\)$", "", stem)
+    number = 1
+    while True:
+        copy_stem = f"{stem} ({kind})" if number == 1 else f"{stem} ({kind} {number})"
+        paths = tuple(posixpath.join(directory, copy_stem + ext + suffix) for suffix in ("", *companions))
+        if not any(path_exists(nc, path) for path in paths):
+            return paths
+        number += 1
+
+
+def pseudonymized_copy_paths(nc: NextcloudApp, user_path: str) -> tuple[str, str]:
+    """Return free paths for the pseudonymized copy, e.g. ``notes (pseudonymized).txt``, and for its mapping."""
+    return copy_paths(nc, user_path, "pseudonymized", (".mapping.json",))
+
+
+# Held from choosing the name of a copy until the copy, and with a pseudonymized copy its mapping, is written: two
+# actions running at the same time in this process thus never write the same file. The analysis runs outside of it.
+COPY_WRITE_LOCK = threading.Lock()
+
+
+class OrphanedCopyError(Exception):
+    """A pseudonymized copy stays without its mapping: the mapping could not be written and the copy not removed."""
+
+    def __init__(self, copy_path: str, mapping_error: Exception):
+        super().__init__(f"its mapping failed with {mapping_error}, and the copy could not be removed")
+        self.copy_path = copy_path
+
+
+def pseudonymize_node(nc: NextcloudApp, node: FsNode, settings: Settings) -> tuple[str, str]:
+    """Write a pseudonymized copy of the text file ``node`` and the mapping beside it; return both paths.
+
+    The entities are detected with ``settings``. Raises ``NotUtf8Error`` when ``node`` is not UTF-8 encoded text.
+    The names of the pair are chosen after the analysis and while ``COPY_WRITE_LOCK`` is held, until both files are
+    written: two actions of this process never share a mapping file, and a mapping belongs to the copy written with
+    it. When the mapping cannot be written, the copy is removed again, as it is of no use without its mapping; when
+    that fails too, ``OrphanedCopyError`` names the copy that stayed, and a later attempt writes the pair under the
+    next free names.
+    """
+    text = download_text(nc, node)
+    pseudonymized, mapping = pseudonymize_text(text, settings=settings)
+    with COPY_WRITE_LOCK:
+        copy_path, mapping_path = pseudonymized_copy_paths(nc, node.user_path)
+        nc.files.upload(copy_path, pseudonymized)
+        try:
+            nc.files.upload(mapping_path, json.dumps(mapping, ensure_ascii=False, indent=2))
+        except Exception as mapping_error:
+            try:
+                nc.files.delete(copy_path)
+            except Exception as delete_error:
+                LOGGER.warning(
+                    "Could not remove the pseudonymized copy %s after its mapping failed with %s: %s",
+                    copy_path,
+                    mapping_error,
+                    delete_error,
+                )
+                raise OrphanedCopyError(copy_path, mapping_error) from mapping_error
+            raise
+    return copy_path, mapping_path
