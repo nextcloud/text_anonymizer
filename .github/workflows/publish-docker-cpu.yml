@@ -4,6 +4,8 @@
 name: Publish CPU Image
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
 
 jobs:
@@ -78,7 +80,12 @@ jobs:
         id: extract_version
         run: |
           cd ${{ env.APP_NAME }}
-          VERSION=$(xmlstarlet sel -t -v "//image-tag" appinfo/info.xml)
+          VERSION=$(xmlstarlet sel -t -v "/info/version" appinfo/info.xml)
+          IMAGE_TAG=$(xmlstarlet sel -t -v "//docker-install/image-tag" appinfo/info.xml)
+          if [ "$IMAGE_TAG" != "$VERSION" ]; then
+            echo "::error file=appinfo/info.xml::image-tag ($IMAGE_TAG) must match version ($VERSION)"
+            exit 1
+          fi
           echo "VERSION=$VERSION" >> $GITHUB_ENV
 
       - name: Log version
@@ -91,6 +98,8 @@ jobs:
           push: true
           context: ./${{ env.APP_NAME }}
           platforms: linux/amd64,linux/arm64
-          tags: ghcr.io/${{ github.repository_owner }}/${{ env.APP_NAME }}:${{ env.VERSION }}
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/${{ env.APP_NAME }}:${{ env.VERSION }}
+            ghcr.io/${{ github.repository_owner }}/${{ env.APP_NAME }}:latest
           build-args: |
             BUILD_TYPE=cpu
