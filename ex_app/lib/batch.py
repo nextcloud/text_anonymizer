@@ -91,9 +91,14 @@ def format_bytes(size: int) -> str:
     return f"{size} bytes"
 
 
+def _limit(max_bytes: int | None) -> int:
+    """``max_bytes``, or the configured limit when it is ``None``."""
+    return max_file_bytes() if max_bytes is None else max_bytes
+
+
 def oversize_detail(size: int, max_bytes: int | None = None) -> str | None:
     """Return the reason ``size`` exceeds the limit, or ``None`` when the file may be redacted."""
-    limit = max_file_bytes() if max_bytes is None else max_bytes
+    limit = _limit(max_bytes)
     if size > limit:
         return f"larger than {format_bytes(limit)}"
     return None
@@ -109,6 +114,18 @@ class OversizeFileError(Exception):
 
 class NotUtf8Error(Exception):
     """The file is not UTF-8 encoded text."""
+
+
+def _check_size(node: FsNode, max_bytes: int | None = None) -> None:
+    """Raise ``OversizeFileError`` when ``node`` is over ``max_bytes`` (the configured limit by default)."""
+    reason = oversize_detail(node.info.size, max_bytes)
+    if reason is not None:
+        raise OversizeFileError(reason)
+
+
+def _error_detail(error: Exception) -> str:
+    """The message of ``error``, or its class name when it has none."""
+    return str(error) or error.__class__.__name__
 
 
 def download_text(nc: NextcloudApp, node: FsNode) -> str:
@@ -257,8 +274,8 @@ class FileResult:
 class BatchReport:
     folder_name: str
     results: list[FileResult] = field(default_factory=list)
-    """Subfolders that could not be listed; their files are not part of the results."""
     unreadable_folders: list[FsNode] = field(default_factory=list)
+    """Subfolders that could not be listed; their files are not part of the results."""
 
     def _with_status(self, status: str) -> list[FileResult]:
         return [result for result in self.results if result.status == status]
@@ -384,9 +401,7 @@ def redact_file_copy(
     Raises ``OversizeFileError`` when the file is over ``max_bytes`` (the configured limit by default), as it was
     given or as it is found under the lock: nothing is read then.
     """
-    reason = oversize_detail(node.info.size, max_bytes)
-    if reason is not None:
-        raise OversizeFileError(reason)
+    _check_size(node, max_bytes)
     with _file_lock(node.info.fileid):
         record = copy_records(nc, [node]).get(node.info.fileid)
         if copies is None:
@@ -410,9 +425,7 @@ def redact_file_copy(
         # The file is looked up before its content is read: a change in between leaves the record older than the
         # file, so the next action writes one more copy; looked up after, a copy of the older content would be
         # taken for current.
-        reason = oversize_detail(node.info.size, max_bytes)
-        if reason is not None:
-            raise OversizeFileError(reason)
+        _check_size(node, max_bytes)
         text = download_text(nc, node)
         copy = nc.files.upload(copy_path, redact(text))
         try:
@@ -449,7 +462,7 @@ def redact_folder(
     """
     if redact is None:
         redact = redact_text
-    limit = max_file_bytes() if max_bytes is None else max_bytes
+    limit = _limit(max_bytes)
     files, oversize, copies, unreadable = collect_text_files(nc, folder, limit)
     report = BatchReport(folder_name=folder.name, results=oversize, unreadable_folders=unreadable)
     # Every original needs its record, also one with no copy in this folder: another user may hold a current copy.
@@ -467,7 +480,7 @@ def redact_folder(
         for node in files:
             if node.user_path in copies and not is_redacted_copy(node.user_path):
                 LOGGER.warning("Failed to redact %s: %s", node.user_path, e)
-                report.results.append(FileResult(node, STATUS_FAILED, str(e) or e.__class__.__name__))
+                report.results.append(FileResult(node, STATUS_FAILED, _error_detail(e)))
         files = [node for node in files if node.user_path not in copies or is_redacted_copy(node.user_path)]
     for index, node in enumerate(files, 1):
         if on_progress is not None:
@@ -486,7 +499,7 @@ def redact_folder(
             report.results.append(FileResult(node, STATUS_FAILED, "not a UTF-8 encoded text file"))
         except Exception as e:
             LOGGER.exception("Failed to redact %s", node.user_path)
-            report.results.append(FileResult(node, STATUS_FAILED, str(e) or e.__class__.__name__))
+            report.results.append(FileResult(node, STATUS_FAILED, _error_detail(e)))
         else:
             if detail is None:
                 report.results.append(FileResult(node, STATUS_SKIPPED, "a redacted copy is already up to date"))
@@ -550,9 +563,7 @@ def pseudonymize_node(nc: NextcloudApp, node: FsNode, settings: Settings) -> tup
     that fails too, ``OrphanedCopyError`` names the copy that stayed, and a later attempt writes the pair under the
     next free names.
     """
-    reason = oversize_detail(node.info.size)
-    if reason is not None:
-        raise OversizeFileError(reason)
+    _check_size(node)
     text = download_text(nc, node)
     # The Files actions have no language input, so the text decides its language, as for a redacted copy.
     pseudonymized, mapping = pseudonymize_text(text, language=None, foreign_identifiers=True, settings=settings)
@@ -590,7 +601,7 @@ def pseudonymize_folder(
     mappings are skipped, and so is a file over ``max_bytes``. ``on_progress`` is called with
     ``(index, total, filename)`` before each file is processed.
     """
-    limit = max_file_bytes() if max_bytes is None else max_bytes
+    limit = _limit(max_bytes)
     files, oversize, _copies, unreadable = collect_text_files(nc, folder, limit)
     report = BatchReport(folder_name=folder.name, results=oversize, unreadable_folders=unreadable)
     for index, node in enumerate(files, 1):
@@ -607,7 +618,7 @@ def pseudonymize_folder(
             report.results.append(FileResult(node, STATUS_FAILED, "not a UTF-8 encoded text file"))
         except Exception as e:
             LOGGER.exception("Failed to pseudonymize %s", node.user_path)
-            report.results.append(FileResult(node, STATUS_FAILED, str(e) or e.__class__.__name__))
+            report.results.append(FileResult(node, STATUS_FAILED, _error_detail(e)))
         else:
             report.results.append(FileResult(node, STATUS_PSEUDONYMIZED, copy_path))
     return report

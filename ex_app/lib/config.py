@@ -86,9 +86,7 @@ def _parse_score_threshold(raw: str) -> float | None:
         value = float(raw)
     except ValueError:
         return None
-    if not 0.0 <= value <= 1.0:
-        return None
-    return value
+    return value if 0.0 <= value <= 1.0 else None
 
 
 def _parse_layered_threshold(raw: str, owner: str) -> float | None:
@@ -648,18 +646,15 @@ def _allow_listed(pattern: regex.Pattern, results: list[RecognizerResult], text:
         start, end = _name_bounds(text, result.start, result.end)
         if end <= start:
             continue
-        span = text[start:end]
-        widened = _widened_span(text, start, end)
-        if _matches(pattern, span, seconds_left):
+        # The region with the greatest start at or before the detection is the only one that
+        # can enclose it; a binary search finds it whatever the number of regions.
+        enclosing = bisect_right(starts, start) - 1
+        if (
+            _matches(pattern, text[start:end], seconds_left)
+            or _matches(pattern, _widened_span(text, start, end), seconds_left)
+            or (enclosing >= 0 and end <= regions[enclosing][1])
+        ):
             listed.add(index)
-        elif _matches(pattern, widened, seconds_left):
-            listed.add(index)
-        else:
-            # The region with the greatest start at or before the detection is the only one that
-            # can enclose it; a binary search finds it whatever the number of regions.
-            enclosing = bisect_right(starts, start) - 1
-            if enclosing >= 0 and end <= regions[enclosing][1]:
-                listed.add(index)
     return listed
 
 
@@ -698,13 +693,12 @@ def filter_results(results: list[RecognizerResult], text: str, settings: Setting
     A pattern that spends its budget or needs more than the cap for one match is ignored for the
     whole call, so its entities stay redacted and no administrator's pattern can hold the app.
     """
-    kept = []
-    for result in results:
-        if settings.score_threshold is not None and result.score < settings.score_threshold:
-            continue
-        if result.entity_type in settings.ignored_entity_types:
-            continue
-        kept.append(result)
+    kept = [
+        result
+        for result in results
+        if (settings.score_threshold is None or result.score >= settings.score_threshold)
+        and result.entity_type not in settings.ignored_entity_types
+    ]
     if not settings.allow_patterns or not kept:
         return kept
     suppressed = set()

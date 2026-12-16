@@ -308,6 +308,13 @@ def _use_gliner(analyzer: AnalyzerEngine, recognizers: list[GLiNERRecognizer]) -
         registry.add_recognizer(recognizer)
 
 
+def _warn_gliner_failed() -> None:
+    """Log the failed load of the GLiNER model that is being handled, with its traceback."""
+    LOGGER.warning(
+        "The GLiNER model %s could not be loaded, using the spaCy detection engine", GLINER_MODEL, exc_info=True
+    )
+
+
 def _enable_gliner(analyzer: AnalyzerEngine, languages: list[str]) -> bool:
     """Switch the analyzer to the GLiNER engine: one recognizer per language, sharing one loaded model.
 
@@ -318,11 +325,7 @@ def _enable_gliner(analyzer: AnalyzerEngine, languages: list[str]) -> bool:
     try:
         recognizers = _build_gliner_recognizers(languages)
     except Exception as error:
-        LOGGER.warning(
-            "The GLiNER model %s could not be loaded, using the spaCy detection engine",
-            GLINER_MODEL,
-            exc_info=True,
-        )
+        _warn_gliner_failed()
         # This load read the storage only: a model that is not there is fetched at once.
         _schedule_gliner_retry(error, immediate=isinstance(error, FileNotFoundError))
         return False
@@ -437,11 +440,7 @@ def _retry_gliner(fallback: tuple[AnalyzerEngine, AnonymizerEngine]) -> None:
         analyzer = AnalyzerEngine(nlp_engine=fallback_analyzer.nlp_engine, registry=registry, supported_languages=languages)
         _use_gliner(analyzer, recognizers)
     except Exception as error:
-        LOGGER.warning(
-            "The GLiNER model %s could not be loaded, using the spaCy detection engine",
-            GLINER_MODEL,
-            exc_info=True,
-        )
+        _warn_gliner_failed()
         with _LOCK:
             _schedule_gliner_retry(error)
     else:
@@ -528,6 +527,13 @@ def detect_language(text: str, supported: list[str]) -> str | None:
             _IDENTIFIER = LanguageIdentifier.from_model_file(MODEL_FILE, norm_probs=True)
         language = _IDENTIFIER.rank(text)[0][0]
     return language if language in supported else None
+
+
+def _language_of(analyzer: AnalyzerEngine, text: str, language: str | None) -> str:
+    """``language``, or with None the language of ``text`` itself, English when the analyzer does not support it."""
+    if language is None:
+        return detect_language(text, analyzer.supported_languages) or "en"
+    return language
 
 
 def _patterns_only(analyzer: AnalyzerEngine, language: str, entities: list[str]) -> bool:
@@ -627,16 +633,15 @@ def _analyze(  # pylint: disable=too-many-positional-arguments
     chunk by chunk: the returned results are final, the kept identifiers of the other languages
     included. Without ``settings``, the results are raw and the caller filters them.
     """
-    chunks: list[tuple[list[RecognizerResult], dict[str, list[RecognizerResult]]]] = []
-    for start, _, chunk_results, chunk_foreign in _analyze_chunks(
-        analyzer, text, language, on_progress, foreign_identifiers
-    ):
-        chunks.append(
-            (
-                _shift_results(chunk_results, start),
-                {other: _shift_results(other_results, start) for other, other_results in chunk_foreign.items()},
-            )
+    chunks = [
+        (
+            _shift_results(chunk_results, start),
+            {other: _shift_results(other_results, start) for other, other_results in chunk_foreign.items()},
         )
+        for start, _, chunk_results, chunk_foreign in _analyze_chunks(
+            analyzer, text, language, on_progress, foreign_identifiers
+        )
+    ]
     everything = [result for own, foreign in chunks for result in chain(own, *foreign.values())]
     kept = set(map(id, _apply_settings(everything, text, settings)))
     return _settled_results(chunks, kept)
@@ -792,8 +797,7 @@ def pseudonymize_text(
     recognizers as in :func:`redact_text`.
     """
     analyzer, anonymizer = _get_engines()
-    if language is None:
-        language = detect_language(text, analyzer.supported_languages) or "en"
+    language = _language_of(analyzer, text, language)
     results = _analyze(analyzer, text, language, on_progress, foreign_identifiers, settings)
     # Every bracketed token of the text, so it holds each placeholder the text already has.
     taken = set(re.findall(r"<[^<>]*>", text))
@@ -840,7 +844,6 @@ def redact_text(
     is left out here whatever the language that found it.
     """
     analyzer, anonymizer = _get_engines()
-    if language is None:
-        language = detect_language(text, analyzer.supported_languages) or "en"
+    language = _language_of(analyzer, text, language)
     results = _analyze(analyzer, text, language, on_progress, foreign_identifiers, settings)
     return _anonymize(anonymizer, text, results).text
