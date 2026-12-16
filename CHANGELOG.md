@@ -12,12 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
 ### Added
 
 - "Contains sensitive text?" (`text_anonymizer:contains_pii`) TaskProcessing task type, which returns "true" or
   "false" depending on whether the input text contains PII. Dates and URLs do not count.
 - `reversible` mode for the "Redact sensitive text" TaskProcessing task type, which replaces each PII entity with a
   numbered placeholder per type and returns the mapping from the placeholders to the original values as a second output.
+- "Redact all text files" action for folders, which writes a redacted copy next to every text file in the folder and
+  its subfolders, skips the files whose copy is up to date, and sums up the run in one notification.
+- A file size limit for the "Redact text" action: a file larger than `TEXT_ANONYMIZER_MAX_FILE_BYTES` (10 MiB by
+  default) is skipped, and the notification says so.
 - "Pseudonymize text" file action for text files, which applies the `reversible` mode of the redact task to a file and
   saves a pseudonymized copy next to the original, together with the mapping from its placeholders to the original
   values in a JSON file beside it. Like "Redact text", it skips a file larger than `TEXT_ANONYMIZER_MAX_FILE_BYTES`
@@ -42,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TEXT_ANONYMIZER_ALLOW_PATTERNS` environment variable: regular expressions for what must never be redacted, e.g.
   public company names. Every task and Files action keeps an entity that a pattern matches as a whole, or that sits
   inside a match. A pattern that is invalid, too broad or too slow is ignored with a warning.
+- The app's log lines, such as the failure of a task or a Files action, are sent to the Nextcloud log.
 
 ### Changed
 
@@ -66,5 +73,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- Links -->
 
-[Unreleased]: https://github.com/nextcloud/text_anonymizer/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/nextcloud/text_anonymizer/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/nextcloud/text_anonymizer/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/nextcloud/text_anonymizer/releases/tag/v0.1.0

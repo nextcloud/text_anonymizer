@@ -3,7 +3,7 @@
 
 [tool.poetry]
 name = "text-anonymizer"
-version = "0.1.0"
+version = "0.2.0"
 description = ""
 authors = [
     "Edward Ly <contact@edward.ly>"

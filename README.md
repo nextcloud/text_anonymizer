@@ -9,7 +9,10 @@ A Nextcloud ExApp that detects and redacts personal and sensitive information (P
 It is useful when the text is going to be used somewhere it might leak, for example in an AI prompt.
 
 It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with the
-[`en_core_web_lg`](https://spacy.io/models/en#en_core_web_lg) spaCy model for named entity recognition.
+[GLiNER PII model](https://huggingface.co/urchade/gliner_multi_pii-v1) for named entity recognition by default. The
+[`en_core_web_lg`](https://spacy.io/models/en#en_core_web_lg) and
+[`de_core_news_lg`](https://spacy.io/models/de#de_core_news_lg) spaCy models serve as the fallback engine, set with
+`TEXT_ANONYMIZER_ENGINE=spacy`, or used while the GLiNER model cannot be loaded.
 
 ## Features
 
@@ -128,7 +131,7 @@ Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see P
   encoded content. Documents such as
   ODT, DOCX or PDF are not supported.
 - **One task at a time.** Tasks are processed one after another, on the CPU only. The first task after the app starts
-  takes several seconds longer while the spaCy model loads.
+  takes several seconds longer while the detection models load.
 - **Entities split across chunks may be missed.** In texts longer than 10,000 characters, an entity that happens to
   span a chunk boundary may not be detected. Chunks are split at line breaks or spaces to make this rare.
 
