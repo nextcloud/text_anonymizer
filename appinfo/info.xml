@@ -10,7 +10,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 	<description>
 	<![CDATA[Detect and redact personal and sensitive information (PII) in text and text files, for example before using the text in an AI prompt.
 
-Powered by [Presidio](https://presidio.dataprivacystack.org/).
+Powered by [Presidio](https://presidio.dataprivacystack.org/) and the [GLiNER PII model](https://huggingface.co/urchade/gliner_multi_pii-v1).
 
 ### Features
 
@@ -20,7 +20,9 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 - The three task types take an optional language, English (the default) or German.
 - **Redact text files**: a "Redact text" action in Files that saves a redacted copy next to the original text file, which is left unchanged.
 - **Pseudonymize text files**: a "Pseudonymize text" action in Files that does the same as the reversible mode of the redact task for a file: it saves a pseudonymized copy next to the original text file, with a JSON file holding the mapping from its placeholders to the original values.
-- **Redact all text files in a folder**: a "Redact all text files" action in Files that redacts every text file in the folder and its subfolders, saves a copy next to each original and reports the outcome in one notification. Beyond text files it takes structured text such as JSON, YAML, XML and shell scripts. Files larger than the size limit are skipped, by this action and by "Redact text".
+- **Redact all text files in a folder**: a "Redact all text files" action in Files that redacts every text file in the folder and its subfolders, saves a copy next to each original and reports the outcome in one notification. Beyond text files it takes structured text such as JSON, YAML, XML and shell scripts.
+- **Pseudonymize all text files in a folder**: a "Pseudonymize all text files" action in Files that saves a pseudonymized copy and its mapping next to every text file in the folder and its subfolders, and reports the outcome in one notification.
+- Files larger than 10 MiB are skipped by every Files action; administrators can change the limit with an environment variable.
 - **Configurable detection**: administrators can set a confidence threshold, ignore entity types and allow-list patterns under Administration settings (Assistant), with environment-variable fallbacks.
 - Detects names, email addresses, phone numbers, locations, dates, credit card numbers, IBANs, IP addresses, URLs and more.
 - Handles long texts and reports task progress.
@@ -32,6 +34,7 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/).
 - The detection task's output, the mapping that the reversible mode returns and the mapping file of a pseudonymized copy all hold the original values, so keep them as private as the original.
 - The Files actions only support UTF-8 encoded plain text files, not documents such as ODT, DOCX or PDF.
 - Tasks are processed one at a time on the CPU.
+- The GLiNER model, about 1.2 GB, is downloaded from the Hugging Face Hub while the app is initialized, and tasks wait for it. If the download fails, texts are analyzed with the spaCy models until a later attempt succeeds.
 	]]>
 	</description>
 	<version>0.2.0</version>
