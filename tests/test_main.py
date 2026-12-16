@@ -9,6 +9,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import batch
 import main
 import pytest
 from config import ADMIN_CONFIG_KEYS, ENV_SCORE_THRESHOLD, Settings
@@ -40,7 +41,13 @@ class FolderNc:
     def __init__(self, files: dict[str, bytes]):
         self.store = dict(files)
         self.nodes = {
-            file_id: SimpleNamespace(is_dir=False, name=path.rsplit("/", 1)[-1], user_path=path, content=content)
+            file_id: SimpleNamespace(
+                is_dir=False,
+                name=path.rsplit("/", 1)[-1],
+                user_path=path,
+                content=content,
+                info=SimpleNamespace(size=len(content)),
+            )
             for file_id, (path, content) in enumerate(files.items(), start=1)
         }
         self.uploads = []
@@ -132,19 +139,22 @@ def events(monkeypatch):
     ],
 )
 def test_pseudonymized_copy_paths(user_path, existing, expected):
-    assert main.pseudonymized_copy_paths(make_nc(existing), user_path) == expected
+    assert batch.pseudonymized_copy_paths(make_nc(existing), user_path) == expected
 
 
 def make_pseudonymize_nc(monkeypatch, content=b"Hi John", mapping=None):
     """Return a mocked ``NextcloudApp`` whose file ``/dir/notes.txt`` holds ``content`` and a pseudonymizer."""
     if mapping is None:
         mapping = {"<PERSON_1>": "John"}
-    monkeypatch.setattr(main, "pseudonymize_text", lambda text, settings: (text.replace("John", "<PERSON_1>"), mapping))
+    monkeypatch.setattr(
+        batch, "pseudonymize_text", lambda text, **kwargs: (text.replace("John", "<PERSON_1>"), mapping)
+    )
     nc = make_nc()
     node = nc.files.by_id.return_value
     node.is_dir = False
     node.name = "notes.txt"
     node.user_path = "/dir/notes.txt"
+    node.info.size = len(content)
     nc.files.download.return_value = content
     return nc
 
@@ -373,11 +383,11 @@ def run_while_one_writes(handler, nc: FolderNc, *file_infos: ActionFileInfo) -> 
 
 
 def test_pseudonymize_file_runs_on_one_stem_write_a_mapping_each(monkeypatch):
-    def pseudonymize(text, settings):
+    def pseudonymize(text, **kwargs):
         original = "John" if "John" in text else "Jane"
         return text.replace(original, "<PERSON_1>"), {"<PERSON_1>": original}
 
-    monkeypatch.setattr(main, "pseudonymize_text", in_both_together(pseudonymize))
+    monkeypatch.setattr(batch, "pseudonymize_text", in_both_together(pseudonymize))
     nc = FolderNc({"/notes.txt": b"Hi John", "/notes.md": b"Hi Jane"})
 
     uploaded_while_one_wrote = run_while_one_writes(
@@ -400,10 +410,10 @@ def test_pseudonymize_file_runs_on_one_stem_write_a_mapping_each(monkeypatch):
 
 
 def test_pseudonymize_file_runs_twice_on_one_file_write_a_pair_each(monkeypatch):
-    def pseudonymize(text, settings):
+    def pseudonymize(text, **kwargs):
         return text.replace("John", "<PERSON_1>"), {}
 
-    monkeypatch.setattr(main, "pseudonymize_text", in_both_together(pseudonymize))
+    monkeypatch.setattr(batch, "pseudonymize_text", in_both_together(pseudonymize))
     nc = FolderNc({"/notes.txt": b"Hi John"})
 
     uploaded_while_one_wrote = run_while_one_writes(
@@ -427,7 +437,7 @@ def test_process_files_goes_on_when_a_notification_fails(monkeypatch, caplog, ha
     nc.notifications.create.side_effect = NextcloudException(412, "Missing capability")
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
     monkeypatch.setattr(main, "redact_text", lambda text, **kwargs: text)
-    monkeypatch.setattr(main, "pseudonymize_text", lambda text, settings: (text, {}))
+    monkeypatch.setattr(batch, "pseudonymize_text", lambda text, **kwargs: (text, {}))
     node = nc.files.by_id.return_value
     node.is_dir = outcome == "missing"
     node.name = "notes.txt"
@@ -460,10 +470,10 @@ def make_action_nc(monkeypatch, raising_in: str) -> MagicMock:
     decode_error = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
     if raising_in == "analysis":
         monkeypatch.setattr(main, "redact_text", MagicMock(side_effect=decode_error))
-        monkeypatch.setattr(main, "pseudonymize_text", MagicMock(side_effect=decode_error))
+        monkeypatch.setattr(batch, "pseudonymize_text", MagicMock(side_effect=decode_error))
     else:
         monkeypatch.setattr(main, "redact_text", lambda text, **kwargs: text)
-        monkeypatch.setattr(main, "pseudonymize_text", lambda text, settings: (text, {"<PERSON_1>": "John"}))
+        monkeypatch.setattr(batch, "pseudonymize_text", lambda text, **kwargs: (text, {"<PERSON_1>": "John"}))
         nc.files.upload.side_effect = decode_error if raising_in == "upload of the copy" else [None, decode_error]
     return nc
 
@@ -505,6 +515,7 @@ def test_enabled_handler_registers_features(events):
         ("redact_pii_file", "Redact text", "/redact_file", "text/", 31),
         ("redact_pii_folder", "Redact all text files", "/redact_file", "unix-directory", 31),
         ("pseudonymize_pii_file", "Pseudonymize text", "/pseudonymize_file", "text/", 32),
+        ("pseudonymize_pii_folder", "Pseudonymize all text files", "/pseudonymize_file", "unix-directory", 32),
     ]
     assert main.APP_ENABLED.is_set()
 
@@ -525,6 +536,7 @@ def test_enabled_handler_unregisters_features(events):
         "redact_pii_file",
         "redact_pii_folder",
         "pseudonymize_pii_file",
+        "pseudonymize_pii_folder",
     ]
     assert not main.APP_ENABLED.is_set()
 

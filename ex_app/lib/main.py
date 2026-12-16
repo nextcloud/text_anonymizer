@@ -11,7 +11,6 @@ import logging.handlers
 import os
 import posixpath
 import queue
-import re
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -25,9 +24,10 @@ from batch import LOGGER as BATCH_LOGGER
 from batch import (
     BatchReport,
     NotUtf8Error,
+    OrphanedCopyError,
     OversizeFileError,
-    download_text,
-    path_exists,
+    pseudonymize_folder,
+    pseudonymize_node,
     redact_file_copy,
     redact_folder,
 )
@@ -61,7 +61,7 @@ from nc_py_api.ex_app.providers.task_processing import (
     TaskType,
 )
 from nc_py_api.ex_app.ui.settings import SettingsField, SettingsFieldType, SettingsForm
-from nc_py_api.files import ActionFileInfo, ActionFileInfoEx, FsNode
+from nc_py_api.files import ActionFileInfo, ActionFileInfoEx
 
 LOGGER = logging.getLogger(__name__)
 
@@ -618,6 +618,7 @@ async def process_tasks() -> None:
 REDACT_FILE_ACTION_NAME = "redact_pii_file"
 REDACT_FOLDER_ACTION_NAME = "redact_pii_folder"
 PSEUDONYMIZE_FILE_ACTION_NAME = "pseudonymize_pii_file"
+PSEUDONYMIZE_FOLDER_ACTION_NAME = "pseudonymize_pii_folder"
 REDACT_FILE_ACTION_HANDLER = "/redact_file"
 PSEUDONYMIZE_FILE_ACTION_HANDLER = "/pseudonymize_file"
 # AppAPI matches by substring, so "text/" matches all text/* types but not e.g. ODT documents or JSON files.
@@ -651,77 +652,14 @@ FILES_ACTIONS = [
         TEXT_FILE_ACTION_MIME,
         REDACT_FILE_ACTION_ORDER + 1,
     ),
+    (
+        PSEUDONYMIZE_FOLDER_ACTION_NAME,
+        "Pseudonymize all text files",
+        PSEUDONYMIZE_FILE_ACTION_HANDLER,
+        REDACT_FOLDER_ACTION_MIME,
+        REDACT_FILE_ACTION_ORDER + 1,
+    ),
 ]
-
-
-def copy_paths(nc: NextcloudApp, user_path: str, kind: str, companions: tuple[str, ...] = ()) -> tuple[str, ...]:
-    """Return free paths next to ``user_path`` for its ``kind`` copy and for the ``companions`` written beside it.
-
-    The copy is e.g. ``notes (redacted).txt`` or ``notes (pseudonymized).txt``; copying an existing copy such as
-    ``notes (redacted).txt`` yields ``notes (redacted 2).txt``. Each companion extends the copy's name, e.g.
-    ``.mapping.json`` names ``notes (pseudonymized).txt.mapping.json``, so a companion is recognized by its copy's
-    name. The number is the first that leaves the copy and every companion free.
-    """
-    directory, name = posixpath.split(user_path)
-    stem, ext = posixpath.splitext(name)
-    stem = re.sub(rf" \({re.escape(kind)}(?: \d+)?\)$", "", stem)
-    number = 1
-    while True:
-        copy_stem = f"{stem} ({kind})" if number == 1 else f"{stem} ({kind} {number})"
-        paths = tuple(posixpath.join(directory, copy_stem + ext + suffix) for suffix in ("", *companions))
-        if not any(path_exists(nc, path) for path in paths):
-            return paths
-        number += 1
-
-
-def pseudonymized_copy_paths(nc: NextcloudApp, user_path: str) -> tuple[str, str]:
-    """Return free paths for the pseudonymized copy, e.g. ``notes (pseudonymized).txt``, and for its mapping."""
-    return copy_paths(nc, user_path, "pseudonymized", (".mapping.json",))
-
-
-# Held from choosing the name of a copy until the copy, and with a pseudonymized copy its mapping, is written: two
-# actions running at the same time in this process thus never write the same file. The analysis runs outside of it.
-COPY_WRITE_LOCK = threading.Lock()
-
-
-class OrphanedCopyError(Exception):
-    """A pseudonymized copy stays without its mapping: the mapping could not be written and the copy not removed."""
-
-    def __init__(self, copy_path: str, mapping_error: Exception):
-        super().__init__(f"its mapping failed with {mapping_error}, and the copy could not be removed")
-        self.copy_path = copy_path
-
-
-def pseudonymize_node(nc: NextcloudApp, node: FsNode, settings: Settings) -> tuple[str, str]:
-    """Write a pseudonymized copy of the text file ``node`` and the mapping beside it; return both paths.
-
-    The entities are detected with ``settings``. Raises ``NotUtf8Error`` when ``node`` is not UTF-8 encoded text.
-    The names of the pair are chosen after the analysis and while ``COPY_WRITE_LOCK`` is held, until both files are
-    written: two actions of this process never share a mapping file, and a mapping belongs to the copy written with
-    it. When the mapping cannot be written, the copy is removed again, as it is of no use without its mapping; when
-    that fails too, ``OrphanedCopyError`` names the copy that stayed, and a later attempt writes the pair under the
-    next free names.
-    """
-    text = download_text(nc, node)
-    pseudonymized, mapping = pseudonymize_text(text, settings=settings)
-    with COPY_WRITE_LOCK:
-        copy_path, mapping_path = pseudonymized_copy_paths(nc, node.user_path)
-        nc.files.upload(copy_path, pseudonymized)
-        try:
-            nc.files.upload(mapping_path, json.dumps(mapping, ensure_ascii=False, indent=2))
-        except Exception as mapping_error:
-            try:
-                nc.files.delete(copy_path)
-            except Exception as delete_error:
-                LOGGER.warning(
-                    "Could not remove the pseudonymized copy %s after its mapping failed with %s: %s",
-                    copy_path,
-                    mapping_error,
-                    delete_error,
-                )
-                raise OrphanedCopyError(copy_path, mapping_error) from mapping_error
-            raise
-    return copy_path, mapping_path
 
 
 def notify(nc: NextcloudApp, subject: str, message: str = "") -> None:
@@ -779,6 +717,9 @@ def pseudonymize_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
             notify(nc, failure, "The file could not be found.")
             return
         copy_path, mapping_path = pseudonymize_node(nc, node, _resolve_action_settings(nc))
+    except OversizeFileError as e:
+        notify(nc, failure, f"The file is {e.reason} and was skipped.")
+        return
     except NotUtf8Error:
         notify(nc, failure, "The file is not a UTF-8 encoded text file.")
         return
@@ -802,9 +743,9 @@ def pseudonymize_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
     )
 
 
-def _log_batch_progress(index: int, total: int, name: str) -> None:
+def _log_batch_progress(index: int, total: int, name: str, verb: str = "Redacting") -> None:
     # One line per file would be one request per file: DEBUG, so that it is sent only while Nextcloud logs debug.
-    LOGGER.debug("Redacting %s (%d of %d)", name, index, total)
+    LOGGER.debug("%s %s (%d of %d)", verb, name, index, total)
 
 
 def redact_folder_action(nc: NextcloudApp, dir_info: ActionFileInfo) -> None:
@@ -836,25 +777,62 @@ def redact_folder_action(nc: NextcloudApp, dir_info: ActionFileInfo) -> None:
         notify(nc, f"Could not redact text files in {dir_info.name}", "An unexpected error occurred.")
 
 
-def notify_batch_summary(nc: NextcloudApp, report: BatchReport) -> None:
-    """Send a single notification summarizing how many files were processed, redacted, failed and skipped."""
-    if not report.found_any:
-        notify(
+def pseudonymize_folder_action(nc: NextcloudApp, dir_info: ActionFileInfo) -> None:
+    """Pseudonymize every text file under the folder recursively and notify the user with one summary."""
+    failure = f"Could not pseudonymize text files in {dir_info.name}"
+    try:
+        node = nc.files.by_id(dir_info.fileId)
+        if node is None or not node.is_dir:
+            notify(nc, failure, "The folder could not be found.")
+            return
+        if not node.is_creatable:
+            LOGGER.warning("Not pseudonymizing %s: no file can be created in this folder", node.user_path)
+            notify(nc, failure, "No file can be created in this folder, so no pseudonymized copy can be written.")
+            return
+        report = pseudonymize_folder(
             nc,
-            f"No text files in {report.folder_name}",
-            f"No redactable text files were found in {report.folder_name}.",
+            node,
+            _resolve_action_settings(nc),
+            on_progress=functools.partial(_log_batch_progress, verb="Pseudonymizing"),
         )
+        notify_batch_summary(nc, report, done="pseudonymized", wanted="text files to pseudonymize")
+    except Exception as e:
+        nc.log(LogLvl.ERROR, f"Failed to pseudonymize text files in {dir_info.fileId}: {e}")
+        notify(nc, failure, "An unexpected error occurred.")
+
+
+def is_folder(file_info: ActionFileInfo) -> bool:
+    """Whether a Files action was started on a folder.
+
+    AppAPI's Files payload reports directories as "folder" (current files plugin) or "dir" (older payloads).
+    """
+    return file_info.fileType.lower() in ("dir", "folder")
+
+
+def pseudonymize_file_or_folder(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
+    (pseudonymize_folder_action if is_folder(file_info) else pseudonymize_file)(nc, file_info)
+
+
+def notify_batch_summary(
+    nc: NextcloudApp, report: BatchReport, done: str = "redacted", wanted: str = "redactable text files"
+) -> None:
+    """Send a single notification summarizing how many files were processed, ``done``, failed and skipped.
+
+    ``wanted`` names the files the folder was searched for, for the notification of a folder without any.
+    """
+    if not report.found_any:
+        notify(nc, f"No text files in {report.folder_name}", f"No {wanted} were found in {report.folder_name}.")
         return
     # Notification bodies are fetched by every client of the user, so they carry counts only;
     # the server log names the files that were skipped or failed and the folders that could not be read.
     message = (
-        f"{report.processed_count} files processed, {len(report.redacted)} redacted, "
+        f"{report.processed_count} files processed, {len(report.written)} {done}, "
         f"{len(report.failed)} failed, {len(report.skipped)} skipped."
     )
     unreadable = len(report.unreadable_folders)
     if unreadable:
         message += f" {unreadable} folder{'s' if unreadable > 1 else ''} could not be read."
-    notify(nc, f"Redacted text files in {report.folder_name}", message)
+    notify(nc, f"{done.capitalize()} text files in {report.folder_name}", message)
 
 
 # Files actions run as background tasks, and a double click can dispatch the same request twice within about a
@@ -910,9 +888,7 @@ def redact_files(user_id: str, files: list[ActionFileInfo]) -> None:
     held = set(todo)
     try:
         for file_id, file_info in todo.items():
-            # AppAPI's Files payload reports directories as "folder" (current files plugin)
-            # or "dir" (older payloads); both dispatch to the folder action.
-            redact = redact_folder_action if file_info.fileType.lower() in ("dir", "folder") else redact_file
+            redact = redact_folder_action if is_folder(file_info) else redact_file
             redact(nc, file_info)
             _release_nodes(user_id, [file_id])
             held.remove(file_id)
@@ -958,7 +934,7 @@ async def pseudonymize_file_action(
     nc: Annotated[AsyncNextcloudApp, Depends(anc_app)],
     background_tasks: BackgroundTasks,
 ):
-    background_tasks.add_task(process_files, await nc.user, files.files, pseudonymize_file)
+    background_tasks.add_task(process_files, await nc.user, files.files, pseudonymize_file_or_folder)
     return JSONResponse(content={})
 
 

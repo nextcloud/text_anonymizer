@@ -33,6 +33,7 @@ from batch import (
     collect_text_files,
     is_text_mime,
     max_file_bytes,
+    pseudonymize_folder,
     redact_folder,
 )
 
@@ -968,6 +969,27 @@ def test_the_file_action_too_skips_a_file_that_grew_past_the_limit_since_it_was_
     ]
 
 
+def test_pseudonymize_file_skips_oversize_file(monkeypatch):
+    nc = FakeNc()
+    node = nc.files.add_file("big.txt", b"x" * 100, "text/plain")
+    monkeypatch.setenv(MAX_FILE_BYTES_ENV, "50")
+    main.pseudonymize_file(nc, action_info(node, "file"))
+    assert nc.files.uploads == {}
+    assert nc.files.downloads == []
+    assert nc.notifications.created == [
+        ("Could not pseudonymize big.txt", "The file is larger than 50 bytes and was skipped.")
+    ]
+
+
+def test_pseudonymize_file_takes_a_file_at_the_limit(monkeypatch):
+    nc = FakeNc()
+    node = nc.files.add_file("notes.txt", b"x" * 50, "text/plain")
+    monkeypatch.setenv(MAX_FILE_BYTES_ENV, "50")
+    monkeypatch.setattr(batch, "pseudonymize_text", lambda text, **kwargs: (text, {}))
+    main.pseudonymize_file(nc, action_info(node, "file"))
+    assert sorted(nc.files.uploads) == ["notes (pseudonymized).txt", "notes (pseudonymized).txt.mapping.json"]
+
+
 def test_redact_file_runs_twice_on_one_file_writes_one_copy_and_tells_the_second_action(monkeypatch):
     monkeypatch.setattr(main, "redact_text", fake_redact)
     nc = FakeNc()
@@ -1022,6 +1044,189 @@ def test_files_action_accepts_the_folder_file_type(monkeypatch):
     monkeypatch.setattr(main, "redact_text", fake_redact)
     main.redact_files("admin", [action_info(docs, "folder")])
     assert "docs/a (redacted).txt" in nc.files.uploads
+
+
+def fake_pseudonymize(text: str, **kwargs) -> tuple[str, dict[str, str]]:
+    return text.replace("John", "<PERSON_1>"), {"<PERSON_1>": "John"} if "John" in text else {}
+
+
+def test_pseudonymize_folder_writes_a_copy_and_a_mapping_next_to_each_text_file(monkeypatch):
+    monkeypatch.setattr(batch, "pseudonymize_text", fake_pseudonymize)
+    nc, docs = build_folder_tree(
+        [
+            ("docs/a.txt", b"Hi John", "text/plain"),
+            ("docs/sub/b.json", b'{"name": "John"}', "application/json"),
+            ("docs/photo.png", b"\x89PNG", "image/png"),
+        ]
+    )
+    report = pseudonymize_folder(nc, docs, Settings())
+    assert sorted(nc.files.uploads) == [
+        "docs/a (pseudonymized).txt",
+        "docs/a (pseudonymized).txt.mapping.json",
+        "docs/sub/b (pseudonymized).json",
+        "docs/sub/b (pseudonymized).json.mapping.json",
+    ]
+    assert nc.files.uploads["docs/a (pseudonymized).txt"] == b"Hi <PERSON_1>"
+    assert json.loads(nc.files.uploads["docs/a (pseudonymized).txt.mapping.json"]) == {"<PERSON_1>": "John"}
+    assert [result.detail for result in report.pseudonymized] == [
+        "docs/a (pseudonymized).txt",
+        "docs/sub/b (pseudonymized).json",
+    ]
+
+
+def test_pseudonymize_folder_never_pseudonymizes_its_own_copies_and_mappings(monkeypatch):
+    monkeypatch.setattr(batch, "pseudonymize_text", fake_pseudonymize)
+    nc, docs = build_folder_tree(
+        [
+            ("docs/a.txt", b"Hi John", "text/plain"),
+            ("docs/a (pseudonymized).txt", b"Hi <PERSON_1>", "text/plain"),
+            ("docs/a (pseudonymized).txt.mapping.json", b'{"<PERSON_1>": "John"}', "application/json"),
+            ("docs/README (pseudonymized 2)", b"Hi", "text/plain"),
+            ("docs/README (pseudonymized 2).mapping.json", b"{}", "application/json"),
+        ]
+    )
+    report = pseudonymize_folder(nc, docs, Settings())
+    assert nc.files.downloads == ["docs/a.txt"]
+    assert sorted(nc.files.uploads) == ["docs/a (pseudonymized 2).txt", "docs/a (pseudonymized 2).txt.mapping.json"]
+    assert len(report.skipped) == 4
+
+
+@pytest.mark.parametrize(
+    ("user_path", "expected"),
+    [
+        ("docs/notes (pseudonymized).txt", True),
+        ("docs/notes (pseudonymized 3).txt.mapping.json", True),
+        ("README (pseudonymized).mapping.json", True),
+        ("docs/notes.txt", False),
+        ("docs/notes (redacted).txt", False),
+        ("docs/config.mapping.json", False),
+    ],
+)
+def test_is_pseudonymized_output(user_path, expected):
+    assert batch.is_pseudonymized_output(user_path) is expected
+
+
+def test_pseudonymize_folder_skips_oversize_and_reports_a_file_that_is_not_utf8(monkeypatch):
+    monkeypatch.setattr(batch, "pseudonymize_text", fake_pseudonymize)
+    nc, docs = build_folder_tree(
+        [
+            ("docs/good.txt", b"Hi John", "text/plain"),
+            ("docs/bad.txt", b"\xff not utf-8", "text/plain"),
+            ("docs/huge.txt", b"x" * 100, "text/plain"),
+        ]
+    )
+    report = pseudonymize_folder(nc, docs, Settings(), max_bytes=50)
+    assert [result.node.name for result in report.pseudonymized] == ["good.txt"]
+    assert [(result.node.name, result.detail) for result in report.failed] == [
+        ("bad.txt", "not a UTF-8 encoded text file")
+    ]
+    assert [result.node.name for result in report.skipped] == ["huge.txt"]
+    assert "docs/huge.txt" not in nc.files.downloads
+    main.notify_batch_summary(nc, report, done="pseudonymized", wanted="text files to pseudonymize")
+    assert nc.notifications.created == [
+        ("Pseudonymized text files in docs", "2 files processed, 1 pseudonymized, 1 failed, 1 skipped.")
+    ]
+
+
+def test_pseudonymize_folder_goes_on_past_a_file_that_fails(monkeypatch, caplog):
+    def pseudonymize(text, **kwargs):
+        if "boom" in text:
+            raise RuntimeError("analysis failed")
+        return fake_pseudonymize(text)
+
+    monkeypatch.setattr(batch, "pseudonymize_text", pseudonymize)
+    nc, docs = build_folder_tree([("docs/a.txt", b"boom", "text/plain"), ("docs/b.txt", b"Hi John", "text/plain")])
+    with caplog.at_level(logging.ERROR, logger="batch"):
+        report = pseudonymize_folder(nc, docs, Settings())
+    assert [(result.node.name, result.detail) for result in report.failed] == [("a.txt", "analysis failed")]
+    assert [result.node.name for result in report.pseudonymized] == ["b.txt"]
+    assert "Failed to pseudonymize docs/a.txt" in caplog.text
+
+
+def test_pseudonymize_folder_action_registered_for_directories_only():
+    nc = FakeNc()
+    main.enabled_handler(True, nc)
+    folder_action = nc.ui.files_dropdown_menu.registered[main.PSEUDONYMIZE_FOLDER_ACTION_NAME]
+    assert folder_action["display_name"] == "Pseudonymize all text files"
+    assert folder_action["callback_url"] == main.PSEUDONYMIZE_FILE_ACTION_HANDLER
+    assert app_api_offers_action("httpd/unix-directory", folder_action["mime"])
+    assert not app_api_offers_action("text/plain", folder_action["mime"])
+
+
+@pytest.mark.parametrize("file_type", ["dir", "folder"])
+def test_pseudonymize_action_dispatches_folders_to_the_folder_run(monkeypatch, file_type):
+    monkeypatch.setattr(batch, "pseudonymize_text", fake_pseudonymize)
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs")
+    nc.files.add_file("docs/a.txt", b"Hi John", "text/plain")
+    notes = nc.files.add_file("notes.txt", b"Hi John", "text/plain")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    main.process_files(
+        "admin", [action_info(docs, file_type), action_info(notes, "file")], main.pseudonymize_file_or_folder
+    )
+    assert sorted(nc.files.uploads) == [
+        "docs/a (pseudonymized).txt",
+        "docs/a (pseudonymized).txt.mapping.json",
+        "notes (pseudonymized).txt",
+        "notes (pseudonymized).txt.mapping.json",
+    ]
+    assert [subject for subject, _ in nc.notifications.created] == [
+        "Pseudonymized text files in docs",
+        "Pseudonymized copy of notes.txt saved as notes (pseudonymized).txt",
+    ]
+
+
+def test_pseudonymize_folder_action_pseudonymizes_each_file_in_its_language(monkeypatch):
+    analyses = []
+    monkeypatch.setattr(batch, "pseudonymize_text", lambda text, **kwargs: analyses.append(kwargs) or (text, {}))
+    nc, docs = build_folder_tree([("docs/a.txt", b"one", "text/plain"), ("docs/sub/b.txt", b"zwei", "text/plain")])
+
+    main.pseudonymize_folder_action(nc, action_info(docs, "dir"))
+
+    assert analyses == [{"language": None, "foreign_identifiers": True, "settings": Settings()}] * 2
+
+
+def test_pseudonymize_folder_action_reports_folder_without_text_files(monkeypatch):
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs")
+    nc.files.add_file("docs/photo.png", b"\x89PNG", "image/png")
+    main.pseudonymize_folder_action(nc, action_info(docs, "dir"))
+    assert nc.notifications.created == [("No text files in docs", "No text files to pseudonymize were found in docs.")]
+
+
+def test_pseudonymize_folder_action_missing_folder_notifies():
+    nc = FakeNc()
+    ghost = FsNode("files/admin/ghost/", fileid=4242, mimetype="httpd/unix-directory")
+    main.pseudonymize_folder_action(nc, action_info(ghost, "dir"))
+    assert nc.notifications.created == [
+        ("Could not pseudonymize text files in ghost", "The folder could not be found.")
+    ]
+
+
+def test_pseudonymize_folder_action_does_not_start_where_no_copy_can_be_written(monkeypatch):
+    monkeypatch.setattr(batch, "pseudonymize_text", fake_pseudonymize)
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs", permissions="SGDN")
+    nc.files.add_file("docs/a.txt", b"Hi John", "text/plain")
+    main.pseudonymize_folder_action(nc, action_info(docs, "folder"))
+    assert nc.files.downloads == []
+    assert nc.files.uploads == {}
+    assert nc.notifications.created == [
+        (
+            "Could not pseudonymize text files in docs",
+            "No file can be created in this folder, so no pseudonymized copy can be written.",
+        )
+    ]
+
+
+def test_pseudonymize_folder_action_logs_its_progress_at_debug(monkeypatch, caplog):
+    monkeypatch.setattr(batch, "pseudonymize_text", fake_pseudonymize)
+    nc, docs = build_folder_tree([("docs/a.txt", b"Hi John", "text/plain")])
+    with caplog.at_level(logging.DEBUG, logger="main"):
+        main.pseudonymize_folder_action(nc, action_info(docs, "dir"))
+    assert [(record.levelno, record.getMessage()) for record in caplog.records if record.name == "main"] == [
+        (logging.DEBUG, "Pseudonymizing a.txt (1 of 1)")
+    ]
 
 
 def run_in_threads(*targets) -> None:

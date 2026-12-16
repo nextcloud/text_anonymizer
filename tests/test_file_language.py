@@ -6,6 +6,7 @@
 from types import SimpleNamespace
 
 import anonymizer
+import batch
 import main
 import pytest
 from config import Settings
@@ -147,6 +148,34 @@ def test_without_the_identifiers_of_other_languages_the_letter_keeps_them(analyz
     for identifier in GERMAN_IDENTIFIERS:
         assert identifier in redacted
     assert analyzer.calls == [("en", None, None, "en")]
+
+
+def test_identifiers_of_another_language_are_pseudonymized_in_a_file(analyzer):
+    """The pseudonymized letter replaces both identifiers too, and the mapping restores them."""
+    pseudonymized, mapping = anonymizer.pseudonymize_text(LETTER, language=None, foreign_identifiers=True)
+
+    for identifier in GERMAN_IDENTIFIERS:
+        assert identifier not in pseudonymized
+    assert mapping == {
+        "<PERSON_1>": "Anna Müller",
+        "<DE_PASSPORT_1>": "L01X00T44",
+        "<DE_SOCIAL_SECURITY_1>": "15070649C103",
+    }
+    assert analyzer.calls == [
+        ("en", None, None, "en"),
+        ("de", ["DE_PASSPORT", "DE_SOCIAL_SECURITY"], anonymizer.FOREIGN_MIN_SCORE, "en"),
+    ]
+
+
+def test_a_german_text_is_pseudonymized_with_the_german_recognizers(analyzer):
+    """Without a language the pseudonymization detects it, as the redaction does."""
+    text = f"{GERMAN} Ihr Personalausweis: L01X00T44"
+
+    pseudonymized, mapping = anonymizer.pseudonymize_text(text, language=None)
+
+    assert mapping == {"<DE_PASSPORT_1>": "L01X00T44"}
+    assert pseudonymized == f"{GERMAN} Ihr Personalausweis: <DE_PASSPORT_1>"
+    assert analyzer.calls == [("de", None, None, "de")]
 
 
 def test_a_recognizer_of_the_other_language_that_needs_a_model_gets_its_own(monkeypatch):
@@ -477,6 +506,35 @@ def test_files_action_lets_the_text_decide_the_language(monkeypatch):
     assert uploaded == [("/letter (redacted).txt", "redacted")]
 
 
+def test_pseudonymize_action_lets_the_text_decide_the_language(monkeypatch):
+    """The pseudonymize action, too, passes no language and asks for the identifiers of every language."""
+    calls, uploaded = [], []
+    monkeypatch.setattr(
+        batch, "pseudonymize_text", lambda text, **kwargs: calls.append(kwargs) or ("pseudonymized", {})
+    )
+    node = SimpleNamespace(
+        name="letter.txt", user_path="/letter.txt", is_dir=False, info=SimpleNamespace(size=len(LETTER.encode()))
+    )
+    nc = SimpleNamespace(
+        files=SimpleNamespace(
+            by_id=lambda file_id: node,
+            by_path=lambda path: (_ for _ in ()).throw(NextcloudException(404, "Not Found")),
+            download=lambda node: LETTER.encode(),
+            upload=lambda path, text: uploaded.append((path, text)),
+        ),
+        appconfig_ex=SimpleNamespace(get_values=lambda keys: []),
+        notifications=SimpleNamespace(create=lambda *args: None),
+    )
+
+    main.pseudonymize_file(nc, SimpleNamespace(fileId=7, name="letter.txt"))
+
+    assert calls == [{"language": None, "foreign_identifiers": True, "settings": Settings()}]
+    assert uploaded == [
+        ("/letter (pseudonymized).txt", "pseudonymized"),
+        ("/letter (pseudonymized).txt.mapping.json", "{}"),
+    ]
+
+
 @pytest.mark.skipif(
     not all(is_package(model) for model in anonymizer.LANGUAGE_MODELS.values()),
     reason="the English and German spaCy models are not installed",
@@ -489,3 +547,18 @@ def test_german_identifiers_in_an_english_letter_are_redacted(monkeypatch):
 
     for identifier in GERMAN_IDENTIFIERS:
         assert identifier not in redacted
+
+
+@pytest.mark.skipif(
+    not all(is_package(model) for model in anonymizer.LANGUAGE_MODELS.values()),
+    reason="the English and German spaCy models are not installed",
+)
+def test_german_identifiers_in_an_english_letter_are_pseudonymized(monkeypatch):
+    """End to end with the spaCy engine: neither identifier stays in the pseudonymized letter."""
+    monkeypatch.setenv(anonymizer.ENGINE_ENV_VAR, anonymizer.ENGINE_SPACY)
+
+    pseudonymized, mapping = anonymizer.pseudonymize_text(LETTER, language=None, foreign_identifiers=True)
+
+    for identifier in GERMAN_IDENTIFIERS:
+        assert identifier not in pseudonymized
+        assert identifier in mapping.values()

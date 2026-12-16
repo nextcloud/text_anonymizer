@@ -37,7 +37,9 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
 - **"Pseudonymize text" action in Files.** It does the same as the `reversible` mode of the redact task, for a file: it
   saves a pseudonymized copy next to the original, e.g. `notes (pseudonymized).txt`, together with the mapping from its
   placeholders to the original values in a JSON file beside it, `notes (pseudonymized).txt.mapping.json`. The mapping
-  holds the original values, so keep it as private as the original and do not share it with the copy.
+  holds the original values, so keep it as private as the original and do not share it with the copy. Like "Redact
+  text", it analyzes a file in the language of its text and replaces the identifiers of the other supported language
+  as well.
 - **"Redact all text files" action for folders.** Folders have an entry that redacts every text file in them, in
   their subfolders too, one file at a time. Each copy is saved next to its original, as the "Redact text" action
   saves it, and a file that already has a copy of its current content is skipped. Every file is analyzed in the
@@ -45,8 +47,12 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
   failed and skipped; the server log names the failed and oversized files and the folders that could not be read.
   Besides `text/*` files, the folder action takes structured text such as JSON, YAML, XML and shell scripts. SVG
   images are left alone.
-- **Files larger than 10 MiB are skipped**, by both redact actions, as redacting a file of that size takes minutes. The
-  "Redact text" action says so in its notification. The limit is the environment variable
+- **"Pseudonymize all text files" action for folders.** It does for every text file in the folder and its subfolders
+  what the "Pseudonymize text" action does for one: each pseudonymized copy and its mapping are saved next to the
+  original. The pseudonymized copies and mappings already in the folder are skipped; every other file gets a new pair
+  on each run. One notification sums up how many files were pseudonymized, failed and skipped.
+- **Files larger than 10 MiB are skipped**, by every Files action, as analyzing a file of that size takes minutes. The
+  "Redact text" and "Pseudonymize text" actions say so in their notification. The limit is the environment variable
   `TEXT_ANONYMIZER_MAX_FILE_BYTES` of the app, in bytes; its default is `10485760`.
 - **Detects Presidio's built-in entity types**, such as names, email addresses, phone numbers, locations, dates,
   credit card numbers, IBANs, IP addresses, URLs and several country-specific ID numbers. See Presidio's
@@ -117,7 +123,8 @@ Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see P
   returns the values it found, and the reversible mode of the redact task returns the mapping from its placeholders to
   the original values, so both need the same care as the input.
 - **Only plain text files.** The "Redact text" and "Pseudonymize text" actions are offered for `text/*` files only,
-  "Redact all text files" for folders, and the three actions work only with UTF-8 encoded content. Documents such as
+  "Redact all text files" and "Pseudonymize all text files" for folders, and the four actions work only with UTF-8
+  encoded content. Documents such as
   ODT, DOCX or PDF are not supported.
 - **One task at a time.** Tasks are processed one after another, on the CPU only. The first task after the app starts
   takes several seconds longer while the spaCy model loads.

@@ -25,6 +25,9 @@ class FakeAnalyzer:
         self.rules = rules
         self.calls: list[str] = []
 
+    def get_supported_entities(self, language: str) -> list[str]:
+        return list(dict.fromkeys(entity_type for entity_type, _, _ in self.rules))
+
     def analyze(self, text: str, language: str, nlp_artifacts=None) -> list[RecognizerResult]:
         assert language == "en"
         self.calls.append(text)
