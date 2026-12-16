@@ -524,13 +524,17 @@ class OrphanedCopyError(Exception):
 def pseudonymize_node(nc: NextcloudApp, node: FsNode, settings: Settings) -> tuple[str, str]:
     """Write a pseudonymized copy of the text file ``node`` and the mapping beside it; return both paths.
 
-    The entities are detected with ``settings``. Raises ``NotUtf8Error`` when ``node`` is not UTF-8 encoded text.
+    The entities are detected with ``settings``. Raises ``OversizeFileError`` when ``node`` is over the size limit,
+    before anything is read, and ``NotUtf8Error`` when it is not UTF-8 encoded text.
     The names of the pair are chosen after the analysis and while ``COPY_WRITE_LOCK`` is held, until both files are
     written: two actions of this process never share a mapping file, and a mapping belongs to the copy written with
     it. When the mapping cannot be written, the copy is removed again, as it is of no use without its mapping; when
     that fails too, ``OrphanedCopyError`` names the copy that stayed, and a later attempt writes the pair under the
     next free names.
     """
+    reason = oversize_detail(node.info.size)
+    if reason is not None:
+        raise OversizeFileError(reason)
     text = download_text(nc, node)
     pseudonymized, mapping = pseudonymize_text(text, settings=settings)
     with COPY_WRITE_LOCK:

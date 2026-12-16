@@ -708,6 +708,9 @@ def pseudonymize_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
             notify(nc, failure, "The file could not be found.")
             return
         copy_path, mapping_path = pseudonymize_node(nc, node, _resolve_action_settings(nc))
+    except OversizeFileError as e:
+        notify(nc, failure, f"The file is {e.reason} and was skipped.")
+        return
     except NotUtf8Error:
         notify(nc, failure, "The file is not a UTF-8 encoded text file.")
         return

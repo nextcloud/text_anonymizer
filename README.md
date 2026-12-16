@@ -45,8 +45,8 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
   failed and skipped; the server log names the failed and oversized files and the folders that could not be read.
   Besides `text/*` files, the folder action takes structured text such as JSON, YAML, XML and shell scripts. SVG
   images are left alone.
-- **Files larger than 10 MiB are skipped**, by both redact actions, as redacting a file of that size takes minutes. The
-  "Redact text" action says so in its notification. The limit is the environment variable
+- **Files larger than 10 MiB are skipped**, by every Files action, as analyzing a file of that size takes minutes. The
+  "Redact text" and "Pseudonymize text" actions say so in their notification. The limit is the environment variable
   `TEXT_ANONYMIZER_MAX_FILE_BYTES` of the app, in bytes; its default is `10485760`.
 - **Detects Presidio's built-in entity types**, such as names, email addresses, phone numbers, locations, dates,
   credit card numbers, IBANs, IP addresses, URLs and several country-specific ID numbers. See Presidio's

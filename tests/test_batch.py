@@ -968,6 +968,27 @@ def test_the_file_action_too_skips_a_file_that_grew_past_the_limit_since_it_was_
     ]
 
 
+def test_pseudonymize_file_skips_oversize_file(monkeypatch):
+    nc = FakeNc()
+    node = nc.files.add_file("big.txt", b"x" * 100, "text/plain")
+    monkeypatch.setenv(MAX_FILE_BYTES_ENV, "50")
+    main.pseudonymize_file(nc, action_info(node, "file"))
+    assert nc.files.uploads == {}
+    assert nc.files.downloads == []
+    assert nc.notifications.created == [
+        ("Could not pseudonymize big.txt", "The file is larger than 50 bytes and was skipped.")
+    ]
+
+
+def test_pseudonymize_file_takes_a_file_at_the_limit(monkeypatch):
+    nc = FakeNc()
+    node = nc.files.add_file("notes.txt", b"x" * 50, "text/plain")
+    monkeypatch.setenv(MAX_FILE_BYTES_ENV, "50")
+    monkeypatch.setattr(batch, "pseudonymize_text", lambda text, **kwargs: (text, {}))
+    main.pseudonymize_file(nc, action_info(node, "file"))
+    assert sorted(nc.files.uploads) == ["notes (pseudonymized).txt", "notes (pseudonymized).txt.mapping.json"]
+
+
 def test_redact_file_runs_twice_on_one_file_writes_one_copy_and_tells_the_second_action(monkeypatch):
     monkeypatch.setattr(main, "redact_text", fake_redact)
     nc = FakeNc()

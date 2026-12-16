@@ -41,7 +41,13 @@ class FolderNc:
     def __init__(self, files: dict[str, bytes]):
         self.store = dict(files)
         self.nodes = {
-            file_id: SimpleNamespace(is_dir=False, name=path.rsplit("/", 1)[-1], user_path=path, content=content)
+            file_id: SimpleNamespace(
+                is_dir=False,
+                name=path.rsplit("/", 1)[-1],
+                user_path=path,
+                content=content,
+                info=SimpleNamespace(size=len(content)),
+            )
             for file_id, (path, content) in enumerate(files.items(), start=1)
         }
         self.uploads = []
@@ -148,6 +154,7 @@ def make_pseudonymize_nc(monkeypatch, content=b"Hi John", mapping=None):
     node.is_dir = False
     node.name = "notes.txt"
     node.user_path = "/dir/notes.txt"
+    node.info.size = len(content)
     nc.files.download.return_value = content
     return nc
 

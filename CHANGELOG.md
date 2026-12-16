@@ -20,7 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   numbered placeholder per type and returns the mapping from the placeholders to the original values as a second output.
 - "Pseudonymize text" file action for text files, which applies the `reversible` mode of the redact task to a file and
   saves a pseudonymized copy next to the original, together with the mapping from its placeholders to the original
-  values in a JSON file beside it.
+  values in a JSON file beside it. Like "Redact text", it skips a file larger than `TEXT_ANONYMIZER_MAX_FILE_BYTES`
+  (10 MiB by default).
 - The GLiNER model as the default detection engine, with the spaCy engine as a fallback. The model, about 1.2 GB, is
   downloaded while the app is initialized and kept in its persistent storage.
 - German language support for the three TaskProcessing task types through an optional language input: "Detect sensitive
