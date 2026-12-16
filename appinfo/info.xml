@@ -55,7 +55,7 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/) and the [GLiNER PI
 		<docker-install>
 			<registry>ghcr.io</registry>
 			<image>nextcloud/text_anonymizer</image>
-			<image-tag>latest</image-tag>
+			<image-tag>0.2.0</image-tag>
 		</docker-install>
 		<environment-variables>
 			<variable>
