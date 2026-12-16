@@ -448,7 +448,7 @@ def test_process_files_goes_on_when_a_notification_fails(monkeypatch, caplog, ha
         nc.files.by_id.side_effect = RuntimeError("boom")
 
     with caplog.at_level(logging.WARNING):
-        main.process_files("admin", [make_file_info(1), make_file_info(2)], handler)
+        main.process_files("admin", [make_file_info(1), make_file_info(2)], handler, "processed")
 
     assert nc.files.by_id.call_count == 2
     assert nc.notifications.create.call_count == 2
@@ -625,7 +625,8 @@ def test_files_actions_wait_while_the_model_downloads(monkeypatch):
     handled = []
     main.MODEL_SETTLED.clear()
     action = threading.Thread(
-        target=main.process_files, args=("admin", [make_file_info(1)], lambda nc, info: handled.append(info.fileId))
+        target=main.process_files,
+        args=("admin", [make_file_info(1)], lambda nc, info: handled.append(info.fileId), "redacted"),
     )
     action.start()
     action.join(0.2)

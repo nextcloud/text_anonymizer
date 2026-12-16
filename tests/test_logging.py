@@ -115,10 +115,10 @@ def test_an_action_logs_at_the_level_nextcloud_publishes_to_its_user(monkeypatch
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
     with logging_to([]):
         nc.capabilities = {"app_api": {"version": "35.0.0"}}  # as answered while no user is set, at the startup
-        main.process_files("admin", [], lambda _nc, _file_info: None)
+        main.process_files("admin", [], lambda _nc, _file_info: None, "redacted")
         assert (main.LOGGER.level, batch.LOGGER.level) == (logging.WARNING, logging.WARNING)
         nc.capabilities = {"app_api": {"loglevel": 0}}
-        main.process_files("admin", [], lambda _nc, _file_info: None)
+        main.process_files("admin", [], lambda _nc, _file_info: None, "redacted")
         assert (main.LOGGER.level, batch.LOGGER.level) == (logging.DEBUG, logging.DEBUG)
 
 
