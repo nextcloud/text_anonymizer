@@ -32,6 +32,8 @@ DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MiB
 MAX_FILE_BYTES_ENV = "TEXT_ANONYMIZER_MAX_FILE_BYTES"
 
 REDACTED_SUFFIX_RE = re.compile(r" \(redacted(?: \d+)?\)$")
+PSEUDONYMIZED_SUFFIX_RE = re.compile(r" \(pseudonymized(?: \d+)?\)$")
+MAPPING_SUFFIX = ".mapping.json"
 
 # Every original remembers the etag it had when its redacted copies were made and which files those copies are, in the
 # key/value store of the ExApp in Nextcloud (``nc.appconfig_ex``): one record per original, under
@@ -61,6 +63,7 @@ RedactFn = Callable[[str], str]
 ProgressCallback = Callable[[int, int, str], None]
 
 STATUS_REDACTED = "redacted"
+STATUS_PSEUDONYMIZED = "pseudonymized"
 STATUS_FAILED = "failed"
 STATUS_SKIPPED = "skipped"
 
@@ -265,6 +268,15 @@ class BatchReport:
         return self._with_status(STATUS_REDACTED)
 
     @property
+    def pseudonymized(self) -> list[FileResult]:
+        return self._with_status(STATUS_PSEUDONYMIZED)
+
+    @property
+    def written(self) -> list[FileResult]:
+        """The files a copy was written for, redacted or pseudonymized."""
+        return self.redacted + self.pseudonymized
+
+    @property
     def failed(self) -> list[FileResult]:
         return self._with_status(STATUS_FAILED)
 
@@ -274,7 +286,7 @@ class BatchReport:
 
     @property
     def processed_count(self) -> int:
-        return len(self.redacted) + len(self.failed)
+        return len(self.written) + len(self.failed)
 
     @property
     def found_any(self) -> bool:
@@ -505,7 +517,13 @@ def copy_paths(nc: NextcloudApp, user_path: str, kind: str, companions: tuple[st
 
 def pseudonymized_copy_paths(nc: NextcloudApp, user_path: str) -> tuple[str, str]:
     """Return free paths for the pseudonymized copy, e.g. ``notes (pseudonymized).txt``, and for its mapping."""
-    return copy_paths(nc, user_path, "pseudonymized", (".mapping.json",))
+    return copy_paths(nc, user_path, "pseudonymized", (MAPPING_SUFFIX,))
+
+
+def is_pseudonymized_output(user_path: str) -> bool:
+    """Whether the file at ``user_path`` is named like a pseudonymized copy or its mapping."""
+    name = posixpath.basename(user_path).removesuffix(MAPPING_SUFFIX)
+    return PSEUDONYMIZED_SUFFIX_RE.search(posixpath.splitext(name)[0]) is not None
 
 
 # Held from choosing the name of a copy until the copy, and with a pseudonymized copy its mapping, is written: two
@@ -555,3 +573,40 @@ def pseudonymize_node(nc: NextcloudApp, node: FsNode, settings: Settings) -> tup
                 raise OrphanedCopyError(copy_path, mapping_error) from mapping_error
             raise
     return copy_path, mapping_path
+
+
+def pseudonymize_folder(
+    nc: NextcloudApp,
+    folder: FsNode,
+    settings: Settings,
+    on_progress: ProgressCallback | None = None,
+    max_bytes: int | None = None,
+) -> BatchReport:
+    """Write a pseudonymized copy and its mapping next to every text file under ``folder`` recursively.
+
+    Files are processed one at a time with ``pseudonymize_node``; a failing file is recorded and the run continues. A
+    subfolder that cannot be listed is recorded too and its files are left out. The pseudonymized copies and their
+    mappings are skipped, and so is a file over ``max_bytes``. ``on_progress`` is called with
+    ``(index, total, filename)`` before each file is processed.
+    """
+    limit = max_file_bytes() if max_bytes is None else max_bytes
+    files, oversize, _copies, unreadable = collect_text_files(nc, folder, limit)
+    report = BatchReport(folder_name=folder.name, results=oversize, unreadable_folders=unreadable)
+    for index, node in enumerate(files, 1):
+        if on_progress is not None:
+            on_progress(index, len(files), node.name)
+        if is_pseudonymized_output(node.user_path):
+            report.results.append(FileResult(node, STATUS_SKIPPED, "a pseudonymized copy is never pseudonymized again"))
+            continue
+        try:
+            copy_path, _mapping_path = pseudonymize_node(nc, node, settings)
+        except OversizeFileError as e:
+            report.results.append(oversize_result(node, e.reason))
+        except NotUtf8Error:
+            report.results.append(FileResult(node, STATUS_FAILED, "not a UTF-8 encoded text file"))
+        except Exception as e:
+            LOGGER.exception("Failed to pseudonymize %s", node.user_path)
+            report.results.append(FileResult(node, STATUS_FAILED, str(e) or e.__class__.__name__))
+        else:
+            report.results.append(FileResult(node, STATUS_PSEUDONYMIZED, copy_path))
+    return report

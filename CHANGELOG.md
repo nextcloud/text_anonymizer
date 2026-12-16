@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   saves a pseudonymized copy next to the original, together with the mapping from its placeholders to the original
   values in a JSON file beside it. Like "Redact text", it skips a file larger than `TEXT_ANONYMIZER_MAX_FILE_BYTES`
   (10 MiB by default).
+- "Pseudonymize all text files" action for folders, which writes a pseudonymized copy and its mapping next to every
+  text file in the folder and its subfolders, and sums up the run in one notification.
 - The GLiNER model as the default detection engine, with the spaCy engine as a fallback. The model, about 1.2 GB, is
   downloaded while the app is initialized and kept in its persistent storage.
 - German language support for the three TaskProcessing task types through an optional language input: "Detect sensitive

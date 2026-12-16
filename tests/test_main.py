@@ -515,6 +515,7 @@ def test_enabled_handler_registers_features(events):
         ("redact_pii_file", "Redact text", "/redact_file", "text/", 31),
         ("redact_pii_folder", "Redact all text files", "/redact_file", "unix-directory", 31),
         ("pseudonymize_pii_file", "Pseudonymize text", "/pseudonymize_file", "text/", 32),
+        ("pseudonymize_pii_folder", "Pseudonymize all text files", "/pseudonymize_file", "unix-directory", 32),
     ]
     assert main.APP_ENABLED.is_set()
 
@@ -535,6 +536,7 @@ def test_enabled_handler_unregisters_features(events):
         "redact_pii_file",
         "redact_pii_folder",
         "pseudonymize_pii_file",
+        "pseudonymize_pii_folder",
     ]
     assert not main.APP_ENABLED.is_set()
 
