@@ -773,7 +773,11 @@ def contains_pii(
 
 
 def pseudonymize_text(
-    text: str, language: str = "en", on_progress: ProgressCallback | None = None, settings: Settings | None = None
+    text: str,
+    language: str | None = "en",
+    on_progress: ProgressCallback | None = None,
+    foreign_identifiers: bool = False,
+    settings: Settings | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Replace every PII entity with a numbered placeholder per unique entity, e.g. ``<PERSON_1>``.
 
@@ -784,16 +788,18 @@ def pseudonymize_text(
 
     A placeholder the text already holds is never assigned, so no key of the mapping occurs in the input and
     the original text is restored by replacing each key in the output by its value. An entity that ``settings``
-    suppress stays in the text and out of the mapping.
+    suppress stays in the text and out of the mapping. ``language`` and ``foreign_identifiers`` choose the
+    recognizers as in :func:`redact_text`.
     """
     analyzer, anonymizer = _get_engines()
-    results = _apply_settings(_analyze(analyzer, text, language, on_progress), text, settings)
-    items = _resolve_overlaps(anonymizer, text, results)
+    if language is None:
+        language = detect_language(text, analyzer.supported_languages) or "en"
+    results = _analyze(analyzer, text, language, on_progress, foreign_identifiers, settings)
     # Every bracketed token of the text, so it holds each placeholder the text already has.
     taken = set(re.findall(r"<[^<>]*>", text))
     placeholders: dict[tuple[str, str], str] = {}
     counters: dict[str, int] = {}
-    for item in sorted(items, key=lambda item: item.start):
+    for item in sorted(_resolve_overlaps(anonymizer, text, results), key=lambda item: item.start):
         key = (item.entity_type, item.text)
         if key not in placeholders:
             number = counters.get(item.entity_type, 0) + 1

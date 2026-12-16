@@ -554,7 +554,8 @@ def pseudonymize_node(nc: NextcloudApp, node: FsNode, settings: Settings) -> tup
     if reason is not None:
         raise OversizeFileError(reason)
     text = download_text(nc, node)
-    pseudonymized, mapping = pseudonymize_text(text, settings=settings)
+    # The Files actions have no language input, so the text decides its language, as for a redacted copy.
+    pseudonymized, mapping = pseudonymize_text(text, language=None, foreign_identifiers=True, settings=settings)
     with COPY_WRITE_LOCK:
         copy_path, mapping_path = pseudonymized_copy_paths(nc, node.user_path)
         nc.files.upload(copy_path, pseudonymized)

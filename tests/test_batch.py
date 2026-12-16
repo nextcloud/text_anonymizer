@@ -1176,6 +1176,16 @@ def test_pseudonymize_action_dispatches_folders_to_the_folder_run(monkeypatch, f
     ]
 
 
+def test_pseudonymize_folder_action_pseudonymizes_each_file_in_its_language(monkeypatch):
+    analyses = []
+    monkeypatch.setattr(batch, "pseudonymize_text", lambda text, **kwargs: analyses.append(kwargs) or (text, {}))
+    nc, docs = build_folder_tree([("docs/a.txt", b"one", "text/plain"), ("docs/sub/b.txt", b"zwei", "text/plain")])
+
+    main.pseudonymize_folder_action(nc, action_info(docs, "dir"))
+
+    assert analyses == [{"language": None, "foreign_identifiers": True, "settings": Settings()}] * 2
+
+
 def test_pseudonymize_folder_action_reports_folder_without_text_files(monkeypatch):
     nc = FakeNc()
     docs = nc.files.add_dir("docs")

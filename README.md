@@ -37,7 +37,9 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
 - **"Pseudonymize text" action in Files.** It does the same as the `reversible` mode of the redact task, for a file: it
   saves a pseudonymized copy next to the original, e.g. `notes (pseudonymized).txt`, together with the mapping from its
   placeholders to the original values in a JSON file beside it, `notes (pseudonymized).txt.mapping.json`. The mapping
-  holds the original values, so keep it as private as the original and do not share it with the copy.
+  holds the original values, so keep it as private as the original and do not share it with the copy. Like "Redact
+  text", it analyzes a file in the language of its text and replaces the identifiers of the other supported language
+  as well.
 - **"Redact all text files" action for folders.** Folders have an entry that redacts every text file in them, in
   their subfolders too, one file at a time. Each copy is saved next to its original, as the "Redact text" action
   saves it, and a file that already has a copy of its current content is skipped. Every file is analyzed in the

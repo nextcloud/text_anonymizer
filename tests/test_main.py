@@ -147,7 +147,7 @@ def make_pseudonymize_nc(monkeypatch, content=b"Hi John", mapping=None):
     if mapping is None:
         mapping = {"<PERSON_1>": "John"}
     monkeypatch.setattr(
-        batch, "pseudonymize_text", lambda text, settings: (text.replace("John", "<PERSON_1>"), mapping)
+        batch, "pseudonymize_text", lambda text, **kwargs: (text.replace("John", "<PERSON_1>"), mapping)
     )
     nc = make_nc()
     node = nc.files.by_id.return_value
@@ -383,7 +383,7 @@ def run_while_one_writes(handler, nc: FolderNc, *file_infos: ActionFileInfo) -> 
 
 
 def test_pseudonymize_file_runs_on_one_stem_write_a_mapping_each(monkeypatch):
-    def pseudonymize(text, settings):
+    def pseudonymize(text, **kwargs):
         original = "John" if "John" in text else "Jane"
         return text.replace(original, "<PERSON_1>"), {"<PERSON_1>": original}
 
@@ -410,7 +410,7 @@ def test_pseudonymize_file_runs_on_one_stem_write_a_mapping_each(monkeypatch):
 
 
 def test_pseudonymize_file_runs_twice_on_one_file_write_a_pair_each(monkeypatch):
-    def pseudonymize(text, settings):
+    def pseudonymize(text, **kwargs):
         return text.replace("John", "<PERSON_1>"), {}
 
     monkeypatch.setattr(batch, "pseudonymize_text", in_both_together(pseudonymize))
@@ -437,7 +437,7 @@ def test_process_files_goes_on_when_a_notification_fails(monkeypatch, caplog, ha
     nc.notifications.create.side_effect = NextcloudException(412, "Missing capability")
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
     monkeypatch.setattr(main, "redact_text", lambda text, **kwargs: text)
-    monkeypatch.setattr(batch, "pseudonymize_text", lambda text, settings: (text, {}))
+    monkeypatch.setattr(batch, "pseudonymize_text", lambda text, **kwargs: (text, {}))
     node = nc.files.by_id.return_value
     node.is_dir = outcome == "missing"
     node.name = "notes.txt"
@@ -473,7 +473,7 @@ def make_action_nc(monkeypatch, raising_in: str) -> MagicMock:
         monkeypatch.setattr(batch, "pseudonymize_text", MagicMock(side_effect=decode_error))
     else:
         monkeypatch.setattr(main, "redact_text", lambda text, **kwargs: text)
-        monkeypatch.setattr(batch, "pseudonymize_text", lambda text, settings: (text, {"<PERSON_1>": "John"}))
+        monkeypatch.setattr(batch, "pseudonymize_text", lambda text, **kwargs: (text, {"<PERSON_1>": "John"}))
         nc.files.upload.side_effect = decode_error if raising_in == "upload of the copy" else [None, decode_error]
     return nc
 
