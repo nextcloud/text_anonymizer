@@ -836,34 +836,34 @@ def notify_batch_summary(
 
 
 # Files actions run as background tasks, and a double click can dispatch the same request twice within about a
-# second. The nodes of a request are claimed when it starts: one on which an action of the same user runs already
-# is left out, as it could only wait for the first one and then report its files as skipped, and the user is told
-# so by a notification. Copies are kept unique by the lock of each original file (see ``redact_file_copy``), which
-# also covers a folder run and a file action on one file.
-_ACTIONS_RUNNING: set[tuple[str, int]] = set()
+# second. The nodes of a request are claimed when it starts, per action: one on which the same action of the same user
+# runs already is left out, as it could only wait for the first one and then report its files as skipped or write a
+# second set of copies, and the user is told so by a notification. Redacted copies are kept unique by the lock of each
+# original file (see ``redact_file_copy``), which also covers a folder run and a file action on one file.
+_ACTIONS_RUNNING: set[tuple[str, str, int]] = set()
 _ACTIONS_RUNNING_GUARD = threading.Lock()
 
 
-def _claim_nodes(user_id: str, file_ids: Iterable[int]) -> set[int]:
-    """Claim each node for an action of the user unless one runs already; return the file ids of those."""
+def _claim_nodes(doing: str, user_id: str, file_ids: Iterable[int]) -> set[int]:
+    """Claim each node for the action ``doing`` of the user unless it runs already; return the file ids of those."""
     with _ACTIONS_RUNNING_GUARD:
-        running = {file_id for file_id in file_ids if (user_id, file_id) in _ACTIONS_RUNNING}
-        _ACTIONS_RUNNING.update((user_id, file_id) for file_id in file_ids if file_id not in running)
+        running = {file_id for file_id in file_ids if (doing, user_id, file_id) in _ACTIONS_RUNNING}
+        _ACTIONS_RUNNING.update((doing, user_id, file_id) for file_id in file_ids if file_id not in running)
     return running
 
 
-def _release_nodes(user_id: str, file_ids: Iterable[int]) -> None:
-    """Give nodes back, so that a later action of the user on them runs."""
+def _release_nodes(doing: str, user_id: str, file_ids: Iterable[int]) -> None:
+    """Give nodes back, so that a later action ``doing`` of the user on them runs."""
     with _ACTIONS_RUNNING_GUARD:
-        _ACTIONS_RUNNING.difference_update((user_id, file_id) for file_id in file_ids)
+        _ACTIONS_RUNNING.difference_update((doing, user_id, file_id) for file_id in file_ids)
 
 
-def notify_actions_running(nc: NextcloudApp, files: list[ActionFileInfo]) -> None:
-    """Tell the user that their request on ``files`` was left out because an action on them runs already."""
+def notify_actions_running(nc: NextcloudApp, files: list[ActionFileInfo], doing: str) -> None:
+    """Tell the user that their request on ``files`` was left out because the action ``doing`` runs on them already."""
     if len(files) == 1:
-        subject = f"{files[0].name} is already being redacted"
+        subject = f"{files[0].name} is already being {doing}"
     else:
-        subject = f"{len(files)} of the selected files are already being redacted"
+        subject = f"{len(files)} of the selected files are already being {doing}"
     try:
         nc.notifications.create(
             subject, "This request was ignored. The result of the one started first comes as a separate notification."
@@ -872,50 +872,54 @@ def notify_actions_running(nc: NextcloudApp, files: list[ActionFileInfo]) -> Non
         LOGGER.error("Failed to tell the user that an action on %s runs already: %s", files[0].name, e)
 
 
-def redact_files(user_id: str, files: list[ActionFileInfo]) -> None:
-    MODEL_SETTLED.wait()
-    nc = NextcloudApp()
-    nc.set_user(user_id)
-    log_at_nextcloud_level(nc)  # the capabilities of the user are fetched by set_user; this costs no request
-    running = _claim_nodes(user_id, {file_info.fileId for file_info in files})
-    # A selection that names a node twice counts it once, dropped or redacted.
-    dropped = {file_info.fileId: file_info for file_info in files if file_info.fileId in running}
-    todo = {file_info.fileId: file_info for file_info in files if file_info.fileId not in running}
-    if dropped:
-        notify_actions_running(nc, list(dropped.values()))
-    # Each claim is given back once, by the request that made it: once a file's action released its claim it is not
-    # released again at the end, as another request may hold the claim since.
-    held = set(todo)
-    try:
-        for file_id, file_info in todo.items():
-            redact = redact_folder_action if is_folder(file_info) else redact_file
-            redact(nc, file_info)
-            _release_nodes(user_id, [file_id])
-            held.remove(file_id)
-    finally:
-        _release_nodes(user_id, held)
-    # Both actions run on the engine, so either may be the first to see a failed load or a recovery.
-    notice = engine_notice()
-    if notice:
-        nc.log(LogLvl.WARNING, notice)
-
-
 def process_files(
-    user_id: str, files: list[ActionFileInfo], process_file: Callable[[NextcloudApp, ActionFileInfo], None]
+    user_id: str,
+    files: list[ActionFileInfo],
+    process_file: Callable[[NextcloudApp, ActionFileInfo], None],
+    doing: str,
 ) -> None:
     """Run ``process_file`` on each file as the user who triggered the action, so Nextcloud checks their permissions.
 
-    A failed load of the GLiNER model, or its recovery, is reported to the Nextcloud log once the files are done.
+    ``doing`` names the action, e.g. ``redacted``: a file or folder on which it runs for the user already is left out
+    and the user told so. A failed load of the GLiNER model, or its recovery, is reported to the Nextcloud log once
+    the files are done.
     """
     MODEL_SETTLED.wait()
     nc = NextcloudApp()
     nc.set_user(user_id)
     log_at_nextcloud_level(nc)  # the capabilities of the user are fetched by set_user; this costs no request
-    for file_info in files:
-        process_file(nc, file_info)
+    running = _claim_nodes(doing, user_id, {file_info.fileId for file_info in files})
+    # A selection that names a node twice counts it once, dropped or processed.
+    dropped = {file_info.fileId: file_info for file_info in files if file_info.fileId in running}
+    todo = {file_info.fileId: file_info for file_info in files if file_info.fileId not in running}
+    if dropped:
+        notify_actions_running(nc, list(dropped.values()), doing)
+    # Each claim is given back once, by the request that made it: once a file's action released its claim it is not
+    # released again at the end, as another request may hold the claim since.
+    held = set(todo)
+    try:
+        for file_id, file_info in todo.items():
+            process_file(nc, file_info)
+            _release_nodes(doing, user_id, [file_id])
+            held.remove(file_id)
+    finally:
+        _release_nodes(doing, user_id, held)
+    # Every action runs on the engine, so any may be the first to see a failed load or a recovery.
     notice = engine_notice()
     if notice:
         nc.log(LogLvl.WARNING, notice)
+
+
+def redact_file_or_folder(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
+    (redact_folder_action if is_folder(file_info) else redact_file)(nc, file_info)
+
+
+def redact_files(user_id: str, files: list[ActionFileInfo]) -> None:
+    process_files(user_id, files, redact_file_or_folder, "redacted")
+
+
+def pseudonymize_files(user_id: str, files: list[ActionFileInfo]) -> None:
+    process_files(user_id, files, pseudonymize_file_or_folder, "pseudonymized")
 
 
 @APP.post(REDACT_FILE_ACTION_HANDLER)
@@ -934,7 +938,7 @@ async def pseudonymize_file_action(
     nc: Annotated[AsyncNextcloudApp, Depends(anc_app)],
     background_tasks: BackgroundTasks,
 ):
-    background_tasks.add_task(process_files, await nc.user, files.files, pseudonymize_file_or_folder)
+    background_tasks.add_task(pseudonymize_files, await nc.user, files.files)
     return JSONResponse(content={})
 
 

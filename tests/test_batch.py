@@ -1162,7 +1162,10 @@ def test_pseudonymize_action_dispatches_folders_to_the_folder_run(monkeypatch, f
     notes = nc.files.add_file("notes.txt", b"Hi John", "text/plain")
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
     main.process_files(
-        "admin", [action_info(docs, file_type), action_info(notes, "file")], main.pseudonymize_file_or_folder
+        "admin",
+        [action_info(docs, file_type), action_info(notes, "file")],
+        main.pseudonymize_file_or_folder,
+        "pseudonymized",
     )
     assert sorted(nc.files.uploads) == [
         "docs/a (pseudonymized).txt",
@@ -1291,6 +1294,61 @@ def test_double_dispatch_redacts_each_file_once_and_tells_about_the_dropped_clic
     assert not main._ACTIONS_RUNNING
 
 
+def slow_pseudonymize(started: threading.Event, release: threading.Event):
+    """A pseudonymization that blocks the first call until ``release`` is set, after ``started`` was set."""
+    redact = slow_until(started, release)
+    return lambda text, **kwargs: (redact(text), {})
+
+
+@pytest.mark.parametrize("file_type", ["dir", "file"])
+def test_double_dispatch_pseudonymizes_once_and_tells_about_the_dropped_click(monkeypatch, file_type):
+    """A double click on a pseudonymize action: one run writes the pairs, the other is dropped and said."""
+    nc = FakeNc()
+    docs = nc.files.add_dir("docs")
+    note = nc.files.add_file("docs/a.txt", b"one", "text/plain")
+    node = docs if file_type == "dir" else note
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    started = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(batch, "pseudonymize_text", slow_pseudonymize(started, release))
+    first = threading.Thread(target=main.pseudonymize_files, args=("admin", [action_info(node, file_type)]))
+    first.start()
+    assert started.wait(timeout=10)
+    main.pseudonymize_files("admin", [action_info(node, file_type)])
+    release.set()
+    first.join(timeout=10)
+    assert not first.is_alive()
+    assert sorted(nc.files.uploads) == ["docs/a (pseudonymized).txt", "docs/a (pseudonymized).txt.mapping.json"]
+    assert nc.notifications.created[0] == (f"{node.name} is already being pseudonymized", DROPPED_REQUEST)
+    assert len(nc.notifications.created) == 2
+    assert not main._ACTIONS_RUNNING
+
+
+def test_a_redaction_running_on_a_file_does_not_hold_back_its_pseudonymization(monkeypatch):
+    """The claims are per action: pseudonymizing a file that is being redacted runs and is not reported as dropped."""
+    nc = FakeNc()
+    node = nc.files.add_file("notes.txt", b"one", "text/plain")
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+    monkeypatch.setattr(batch, "pseudonymize_text", lambda text, **kwargs: (text, {}))
+    started = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(main, "redact_text", slow_until(started, release))
+    redaction = threading.Thread(target=main.redact_files, args=("admin", [action_info(node, "file")]))
+    redaction.start()
+    assert started.wait(timeout=10)
+    main.pseudonymize_files("admin", [action_info(node, "file")])
+    release.set()
+    redaction.join(timeout=10)
+    assert not redaction.is_alive()
+    assert sorted(nc.files.uploads) == [
+        "notes (pseudonymized).txt",
+        "notes (pseudonymized).txt.mapping.json",
+        "notes (redacted).txt",
+    ]
+    assert not any("already being" in subject for subject, _ in nc.notifications.created)
+    assert not main._ACTIONS_RUNNING
+
+
 def test_a_repeated_request_on_a_selection_is_left_out_as_a_whole(monkeypatch):
     """A second click on a selection of files redacts none of them a second time, and one notification says so."""
     nc = FakeNc()
@@ -1330,12 +1388,13 @@ def test_a_failed_notification_of_a_dropped_file_does_not_cost_the_other_files(m
 
     nc.notifications.create = failing_create
     with main._ACTIONS_RUNNING_GUARD:
-        main._ACTIONS_RUNNING.add(("admin", busy.info.fileid))  # an action of the same user runs on it already
+        # An action of the same user runs on it already.
+        main._ACTIONS_RUNNING.add(("redacted", "admin", busy.info.fileid))
     try:
         main.redact_files("admin", [action_info(busy, "file"), action_info(free, "file")])
     finally:
         with main._ACTIONS_RUNNING_GUARD:
-            main._ACTIONS_RUNNING.discard(("admin", busy.info.fileid))
+            main._ACTIONS_RUNNING.discard(("redacted", "admin", busy.info.fileid))
     assert list(nc.files.uploads) == ["free (redacted).txt"]
     assert nc.notifications.created == [("Redacted copy of free.txt saved as free (redacted).txt", "")]
 
@@ -1387,7 +1446,7 @@ def test_a_request_gives_back_only_the_claims_it_still_holds(monkeypatch):
         assert not first.is_alive()
         # The first request ended while the second holds a.txt: the claim of the second survived its end.
         with main._ACTIONS_RUNNING_GUARD:
-            assert ("admin", a.info.fileid) in main._ACTIONS_RUNNING
+            assert ("redacted", "admin", a.info.fileid) in main._ACTIONS_RUNNING
         third.start()
         third.join(timeout=10)
         assert not third.is_alive()  # told at once: it does not wait for the file of the second request

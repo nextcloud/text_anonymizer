@@ -46,7 +46,8 @@ def test_files_action_reports_a_failed_load_to_the_nextcloud_log(monkeypatch):
     )
     monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
 
-    main.process_files("admin", [object(), object()], lambda nc, file_info: None)
+    files = [SimpleNamespace(fileId=1, name="a.txt"), SimpleNamespace(fileId=2, name="b.txt")]
+    main.process_files("admin", files, lambda nc, file_info: None, "redacted")
 
     assert len(logged) == 1
     assert logged[0][0] == LogLvl.WARNING
