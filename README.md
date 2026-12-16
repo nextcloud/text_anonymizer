@@ -62,14 +62,15 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
 - **Picks up tasks quickly.** On Nextcloud 33 and later, Nextcloud notifies the app as soon as a new task is
   scheduled. On older versions, the app checks for new tasks every 5 seconds.
 - **Configurable detection.** Administrators can set a confidence threshold, ignore entity types and allow-list
-  patterns under Administration settings (ExApps Settings), with environment-variable fallbacks. See
+  patterns under Administration settings (Assistant), with environment-variable fallbacks. See
   [Configuration](#configuration).
 
 ## Configuration
 
-Detection is configured by administrators under Administration settings (ExApps Settings). Each
-setting has an environment-variable fallback with the same name: a value saved by an administrator
-overrides the environment variable, and the environment variable overrides the built-in default. An
+Detection is configured by administrators under Administration settings (Assistant; Artificial
+Intelligence on Nextcloud 31). Each setting has an environment-variable fallback with the same name: a
+value saved by an administrator overrides the environment variable, and the environment variable
+overrides the built-in default. An
 empty or invalid value saved by an administrator keeps the environment value, so a list that the
 environment sets is removed by removing the variable.
 

@@ -19,7 +19,14 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import batch
-from anonymizer import contains_pii, detect_pii, download_model, engine_state, pseudonymize_text, redact_text
+from anonymizer import (
+    contains_pii,
+    detect_pii,
+    download_model,
+    engine_state,
+    pseudonymize_text,
+    redact_text,
+)
 from batch import LOGGER as BATCH_LOGGER
 from batch import (
     BatchReport,
@@ -43,7 +50,12 @@ from config import (
 from fastapi import BackgroundTasks, Depends, FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from nc_py_api import AsyncNextcloudApp, NextcloudApp, NextcloudException, NextcloudExceptionNotFound
+from nc_py_api import (
+    AsyncNextcloudApp,
+    NextcloudApp,
+    NextcloudException,
+    NextcloudExceptionNotFound,
+)
 from nc_py_api.ex_app import (
     AppAPIAuthMiddleware,
     LogLvl,
@@ -273,6 +285,7 @@ async def init(background_tasks: BackgroundTasks, nc: Annotated[NextcloudApp, De
     background_tasks.add_task(init_task, nc)
     return JSONResponse(content={})
 
+
 DETECT_PII_TASK_TYPE = TaskType(
     id="text_anonymizer:detect_pii",
     name="Detect sensitive text",
@@ -398,8 +411,8 @@ TASK_HANDLERS = {
     CONTAINS_PII_TASK_TYPE.id: handle_contains_pii,
 }
 
-# The declarative settings section AppAPI ships for ExApps ("ExApps Settings").
-ADMIN_SETTINGS_SECTION_ID = "declarative_settings"
+# The core admin section the Assistant settings live in ("Assistant"; "Artificial Intelligence" before Nextcloud 32).
+ADMIN_SETTINGS_SECTION_ID = "ai"
 # The Nextcloud settings UI submits the form id with the app id prefix stripped, so an id
 # containing the prefix would make every real-UI save address an unregistered form and the
 # saved value would be silently dropped.

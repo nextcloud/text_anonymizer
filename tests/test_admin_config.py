@@ -251,7 +251,7 @@ def test_admin_form_fields_are_the_appconfig_keys_with_builtin_defaults() -> Non
     form = _form()
     assert form.id == "detection_settings"
     assert form.section_type == "admin"
-    assert form.section_id == "declarative_settings"
+    assert form.section_id == "ai"
     assert [f.id for f in form.fields] == list(ADMIN_CONFIG_KEYS)
     assert [f.default for f in form.fields] == ["", "", ""]
 
