@@ -47,6 +47,9 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/) and the [GLiNER PI
 	<repository type="git">https://github.com/nextcloud/text_anonymizer</repository>
 	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_assistant_reversible.png</screenshot>
 	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_assistant_reversible_mapping.png</screenshot>
+	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_assistant_detect_input.png</screenshot>
+	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_assistant_detect.png</screenshot>
+	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_assistant_detect_german.png</screenshot>
 	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_folder_action.png</screenshot>
 	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_folder_notification.png</screenshot>
 	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_folder_redacted_copies.png</screenshot>

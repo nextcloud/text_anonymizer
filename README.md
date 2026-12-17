@@ -113,6 +113,12 @@ Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see P
 
 ![Mapping output of the reversible mode, from each numbered placeholder to its original value](screenshots/screenshot_assistant_reversible_mapping.png)
 
+![Detect sensitive text task in the Nextcloud Assistant, with an English meeting note as input](screenshots/screenshot_assistant_detect_input.png)
+
+![Detect sensitive text task listing the PII entities found in an English meeting note](screenshots/screenshot_assistant_detect.png)
+
+![Detect sensitive text task with the language set to Deutsch, listing the PII entities found in a German meeting protocol](screenshots/screenshot_assistant_detect_german.png)
+
 ![Redact all text files and Pseudonymize all text files actions in the action menu of a folder](screenshots/screenshot_folder_action.png)
 
 ![Notifications summing up two runs of the Redact all text files action: one redacted 6 files, the next skipped the 12 files that were up to date or already redacted copies](screenshots/screenshot_folder_notification.png)
