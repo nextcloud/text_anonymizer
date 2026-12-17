@@ -33,10 +33,10 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
   copy next to the original, e.g. `notes (redacted).txt` (then `notes (redacted 2).txt`, and so on), and leaves the
   original file unchanged. A notification tells the user when the copy is ready or why it failed. Files are read and
   written as the user who started the action, so Nextcloud's usual file permissions apply. A redacted copy is never
-  redacted again: when the original has changed since, a new copy is written next to the older one, which stays
-  until it is deleted. The language of the text decides which recognizers run; identifiers that only the other
-  supported language's recognizers know, such as a German passport number in an English letter, are redacted as
-  well.
+  redacted again. A file whose redacted copy was made from its current content is skipped; when the original has
+  changed since, a new copy is written next to the older one, which stays until it is deleted. The language of the
+  text decides which recognizers run; identifiers that only the other supported language's recognizers know, such
+  as a German passport number in an English letter, are redacted as well.
 - **"Pseudonymize text" action in Files.** It does the same as the `reversible` mode of the redact task, for a file: it
   saves a pseudonymized copy next to the original, e.g. `notes (pseudonymized).txt`, together with the mapping from its
   placeholders to the original values in a JSON file beside it, `notes (pseudonymized).txt.mapping.json`. The mapping
@@ -67,6 +67,8 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
 - **Configurable detection.** Administrators can set a confidence threshold, ignore entity types and allow-list
   patterns under Administration settings (Assistant), with environment-variable fallbacks. See
   [Configuration](#configuration).
+- **Logs to Nextcloud.** The app's log lines, such as the failure of a task or a Files action, are sent to the
+  Nextcloud log, at the log level Nextcloud is set to.
 
 ## Configuration
 
@@ -107,11 +109,35 @@ Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see P
 
 ## Screenshots
 
-![Redact sensitive text task in the Nextcloud Assistant, with each PII entity replaced by a placeholder](screenshots/screenshot_assistant_redact.png)
+![Redact sensitive text task in reversible mode, with each PII entity replaced by a numbered placeholder](screenshots/screenshot_assistant_reversible.png)
 
-![Detect sensitive text task in the Nextcloud Assistant, listing the PII entities found in a sample text](screenshots/screenshot_assistant_detect.png)
+![Mapping output of the reversible mode, from each numbered placeholder to its original value](screenshots/screenshot_assistant_reversible_mapping.png)
 
-![Redact text action in the Files action menu, next to previously created redacted copies](screenshots/screenshot_file_action.png)
+An example workflow: the pseudonymized text is summarized by another Assistant task, and the placeholders in the
+summary are then replaced with the original values from the mapping. Text Anonymizer itself does not put the original
+values back.
+
+![Summarize task in the Nextcloud Assistant, run on the pseudonymized meeting note](screenshots/screenshot_workflow_summarize.png)
+
+![Summary with its placeholders replaced by the original values from the mapping of the reversible mode](screenshots/screenshot_workflow_restored.png)
+
+![Detect sensitive text task in the Nextcloud Assistant, with an English meeting note as input](screenshots/screenshot_assistant_detect_input.png)
+
+![Detect sensitive text task listing the PII entities found in an English meeting note](screenshots/screenshot_assistant_detect.png)
+
+![Detect sensitive text task with the language set to Deutsch, listing the PII entities found in a German meeting protocol](screenshots/screenshot_assistant_detect_german.png)
+
+![Redact all text files and Pseudonymize all text files actions in the action menu of a folder](screenshots/screenshot_folder_action.png)
+
+![Notifications summing up two runs of the Redact all text files action: one redacted 6 files, the next skipped the 12 files that were up to date or already redacted copies](screenshots/screenshot_folder_notification.png)
+
+![Folder with a redacted copy next to each text file after the Redact all text files action](screenshots/screenshot_folder_redacted_copies.png)
+
+![Redacted copy of a text file opened in Nextcloud, with placeholders in place of the names, date, IBAN, e-mail address and phone number](screenshots/screenshot_redacted_file.png)
+
+![German meeting protocol opened in Nextcloud before redaction](screenshots/screenshot_german_file.png)
+
+![Redacted copy of the German meeting protocol, with placeholders in place of the names, places, IBAN, phone number and IP address](screenshots/screenshot_german_file_redacted.png)
 
 ## Limitations
 
@@ -134,10 +160,14 @@ Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see P
   takes several seconds longer while the detection models load.
 - **Entities split across chunks may be missed.** In texts longer than 10,000 characters, an entity that happens to
   span a chunk boundary may not be detected. Chunks are split at line breaks or spaces to make this rare.
+- **Copies made by 0.1.0 are not recognised as up to date.** After an upgrade from 0.1.0, the first "Redact text" or
+  "Redact all text files" action on a file that already has a redacted copy writes one more numbered copy next to it.
+- **Uninstalling leaves records behind.** The app keeps one small record per redacted file in Nextcloud's app
+  configuration, and uninstalling the app does not remove these records.
 
 ## Requirements
 
-- Nextcloud server version 31 or later with [AppAPI](https://github.com/nextcloud/app_api) and a configured deploy daemon.
+- Nextcloud server version 31 to 36 with [AppAPI](https://github.com/nextcloud/app_api) and a configured deploy daemon.
 - The image is built for CPUs; GPUs are not supported at this time.
 
 ## Development
