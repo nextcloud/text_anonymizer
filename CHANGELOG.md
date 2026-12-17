@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The three task types take the language of their text by default, as the Files actions do: the language input has
+  a new first option, "Detect automatically" (`auto`), which is its default, and a task without a language is
+  analyzed the same way. A text in a language other than English or German is analyzed as English, as before. Set
+  `en` or `de` to keep the language fixed; a task without a language was analyzed as English before.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

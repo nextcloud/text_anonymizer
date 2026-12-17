@@ -738,14 +738,18 @@ def _apply_settings(
 
 
 def detect_pii(
-    text: str, language: str = "en", on_progress: ProgressCallback | None = None, settings: Settings | None = None
+    text: str,
+    language: str | None = "en",
+    on_progress: ProgressCallback | None = None,
+    settings: Settings | None = None,
 ) -> str:
     """List each distinct PII entity in ``text`` as a ``TYPE: value`` line, in order of first appearance.
 
     Overlapping entities are resolved the same way as in :func:`redact_text`, so the list matches what would be
-    redacted. Returns an empty string if no PII was found.
+    redacted. Returns an empty string if no PII was found. ``language=None`` takes the language of the text itself.
     """
     analyzer, anonymizer = _get_engines()
+    language = _language_of(analyzer, text, language)
     results = _apply_settings(_analyze(analyzer, text, language, on_progress), text, settings)
     items = _resolve_overlaps(anonymizer, text, results)
     entities = dict.fromkeys((item.entity_type, item.text) for item in sorted(items, key=lambda item: item.start))
@@ -753,7 +757,10 @@ def detect_pii(
 
 
 def contains_pii(
-    text: str, language: str = "en", on_progress: ProgressCallback | None = None, settings: Settings | None = None
+    text: str,
+    language: str | None = "en",
+    on_progress: ProgressCallback | None = None,
+    settings: Settings | None = None,
 ) -> bool:
     """Return whether ``text`` holds an entity that can identify a person.
 
@@ -763,8 +770,10 @@ def contains_pii(
     left out of the resolution first, as the Presidio resolution would otherwise let the URL hide that entity, e.g.
     an email address in the link's query, which the other tasks report and replace only as part of the URL. The
     chunks after the first one holding a counted entity are not analyzed, and the progress is reported as complete.
+    ``language=None`` takes the language of the text itself.
     """
     analyzer, anonymizer = _get_engines()
+    language = _language_of(analyzer, text, language)
     for start, end, chunk_results, _ in _analyze_chunks(analyzer, text, language, on_progress):
         chunk = text[start:end]
         kept = _apply_settings(chunk_results, chunk, settings)
