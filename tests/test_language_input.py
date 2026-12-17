@@ -15,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ex_app" / "lib"
 import anonymizer  # noqa: E402
 import main  # noqa: E402
 
+GERMAN_TEXT = "Anna Müller wohnt seit vielen Jahren in Berlin und arbeitet dort als Lehrerin an einer Schule."
+
 
 class RecordingAnalyzer:
     """AnalyzerEngine stand-in recording the language of each analyze call, so the language
@@ -44,9 +46,33 @@ def test_detect_task_forwards_the_language_input(monkeypatch) -> None:
     assert analyzer.languages == ["de"]
 
 
-def test_detect_task_defaults_to_english_without_a_language(monkeypatch) -> None:
+def test_detect_task_takes_the_language_of_the_text_without_a_language(monkeypatch) -> None:
     analyzer = _recording_analyzer(monkeypatch)
-    main.TASK_HANDLERS["text_anonymizer:detect_pii"]({"input": "Nothing to see."})
+    main.TASK_HANDLERS["text_anonymizer:detect_pii"]({"input": GERMAN_TEXT})
+    assert analyzer.languages == ["de"]
+
+
+def test_detect_task_takes_the_language_of_the_text_with_auto(monkeypatch) -> None:
+    analyzer = _recording_analyzer(monkeypatch)
+    main.TASK_HANDLERS["text_anonymizer:detect_pii"]({"input": GERMAN_TEXT, "language": "auto"})
+    assert analyzer.languages == ["de"]
+
+
+def test_redact_task_takes_the_language_of_the_text_without_a_language(monkeypatch) -> None:
+    analyzer = _recording_analyzer(monkeypatch)
+    main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": GERMAN_TEXT})
+    assert analyzer.languages == ["de"]
+
+
+def test_reversible_redact_task_takes_the_language_of_the_text_without_a_language(monkeypatch) -> None:
+    analyzer = _recording_analyzer(monkeypatch)
+    main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": GERMAN_TEXT, "mode": "reversible"})
+    assert analyzer.languages == ["de"]
+
+
+def test_explicit_language_wins_over_the_language_of_the_text(monkeypatch) -> None:
+    analyzer = _recording_analyzer(monkeypatch)
+    main.TASK_HANDLERS["text_anonymizer:detect_pii"]({"input": GERMAN_TEXT, "language": "en"})
     assert analyzer.languages == ["en"]
 
 
@@ -74,11 +100,19 @@ def test_contains_task_forwards_the_language_input(monkeypatch) -> None:
     assert analyzer.languages == ["de"]
 
 
-def test_contains_task_defaults_to_english_without_a_language(monkeypatch) -> None:
+def test_contains_task_takes_the_language_of_the_text_without_a_language(monkeypatch) -> None:
     analyzer = _recording_analyzer(monkeypatch)
-    output = main.TASK_HANDLERS["text_anonymizer:contains_pii"]({"input": "Nothing to see."})
-    assert analyzer.languages == ["en"]
+    output = main.TASK_HANDLERS["text_anonymizer:contains_pii"]({"input": GERMAN_TEXT})
+    assert analyzer.languages == ["de"]
     assert output == {"contains_pii": "false"}
+
+
+def test_text_in_an_unsupported_language_is_analyzed_as_english_without_a_language(monkeypatch) -> None:
+    analyzer = _recording_analyzer(monkeypatch)
+    main.TASK_HANDLERS["text_anonymizer:detect_pii"](
+        {"input": "Marie Dupont habite à Lyon et travaille dans une boulangerie près de la gare."}
+    )
+    assert analyzer.languages == ["en"]
 
 
 def test_every_task_type_offers_the_language_input() -> None:
@@ -89,7 +123,15 @@ def test_every_task_type_offers_the_language_input() -> None:
     for provider, _ in main.TASK_PROCESSING_PROVIDERS:
         assert "language" in [descriptor.name for descriptor in provider.optional_input_shape]
         assert provider.optional_input_shape_enum_values["language"] == main.LANGUAGE_ENUM_VALUES["language"]
-        assert provider.optional_input_shape_defaults["language"] == "en"
+        assert provider.optional_input_shape_defaults["language"] == "auto"
+
+
+def test_the_language_input_offers_automatic_detection_first() -> None:
+    assert [(value.name, value.value) for value in main.LANGUAGE_ENUM_VALUES["language"]] == [
+        ("Detect automatically", "auto"),
+        ("English", "en"),
+        ("Deutsch", "de"),
+    ]
 
 
 def test_unsupported_task_language_falls_back_to_english(monkeypatch) -> None:

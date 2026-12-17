@@ -77,16 +77,22 @@ from nc_py_api.files import ActionFileInfo, ActionFileInfoEx
 
 LOGGER = logging.getLogger(__name__)
 
-# Optional language selector shared by all task types; English is the default.
+# Optional language selector shared by all task types. By default the text decides its language, as it does for
+# the Files actions, so that callers such as automated workflows need not know it.
+LANGUAGE_AUTO = "auto"
 LANGUAGE_INPUT = ShapeDescriptor(
     name="language",
     description="Language of the text",
     shape_type=ShapeType.ENUM,
 )
 LANGUAGE_ENUM_VALUES = {
-    "language": [ShapeEnumValue(name="English", value="en"), ShapeEnumValue(name="Deutsch", value="de")],
+    "language": [
+        ShapeEnumValue(name="Detect automatically", value=LANGUAGE_AUTO),
+        ShapeEnumValue(name="English", value="en"),
+        ShapeEnumValue(name="Deutsch", value="de"),
+    ],
 }
-LANGUAGE_DEFAULTS = {"language": "en"}
+LANGUAGE_DEFAULTS = {"language": LANGUAGE_AUTO}
 
 
 # The app's log lines are sent to Nextcloud from a thread of their own, so that no thread that logs waits
@@ -367,10 +373,20 @@ CONTAINS_PII_PROVIDER = TaskProcessingProvider(
 )
 
 
+def _task_language(task_input: dict[str, Any]) -> str | None:
+    """The language the task asks for, or None to take the language of the text itself.
+
+    A task without a language, or with ``auto``, is analyzed in the language of its text, as the declared shape
+    default says; a text in a language the app does not support is analyzed as English.
+    """
+    language = task_input.get("language") or LANGUAGE_AUTO
+    return None if language == LANGUAGE_AUTO else language
+
+
 def _run_on_input(analysis: Callable[..., Any], task_input: dict[str, Any], on_progress, settings) -> Any:
-    """Run ``analysis`` on the task's text in its language, which defaults to English (the declared shape default)."""
+    """Run ``analysis`` on the task's text in the language the task asks for, see :func:`_task_language`."""
     return analysis(
-        task_input["input"], language=task_input.get("language") or "en", on_progress=on_progress, settings=settings
+        task_input["input"], language=_task_language(task_input), on_progress=on_progress, settings=settings
     )
 
 
