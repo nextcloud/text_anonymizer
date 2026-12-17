@@ -113,6 +113,14 @@ Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see P
 
 ![Mapping output of the reversible mode, from each numbered placeholder to its original value](screenshots/screenshot_assistant_reversible_mapping.png)
 
+An example workflow: the pseudonymized text is summarized by another Assistant task, and the placeholders in the
+summary are then replaced with the original values from the mapping. Text Anonymizer itself does not put the original
+values back.
+
+![Summarize task in the Nextcloud Assistant, run on the pseudonymized meeting note](screenshots/screenshot_workflow_summarize.png)
+
+![Summary with its placeholders replaced by the original values from the mapping of the reversible mode](screenshots/screenshot_workflow_restored.png)
+
 ![Detect sensitive text task in the Nextcloud Assistant, with an English meeting note as input](screenshots/screenshot_assistant_detect_input.png)
 
 ![Detect sensitive text task listing the PII entities found in an English meeting note](screenshots/screenshot_assistant_detect.png)
@@ -126,6 +134,10 @@ Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see P
 ![Folder with a redacted copy next to each text file after the Redact all text files action](screenshots/screenshot_folder_redacted_copies.png)
 
 ![Redacted copy of a text file opened in Nextcloud, with placeholders in place of the names, date, IBAN, e-mail address and phone number](screenshots/screenshot_redacted_file.png)
+
+![German meeting protocol opened in Nextcloud before redaction](screenshots/screenshot_german_file.png)
+
+![Redacted copy of the German meeting protocol, with placeholders in place of the names, places, IBAN, phone number and IP address](screenshots/screenshot_german_file_redacted.png)
 
 ## Limitations
 
