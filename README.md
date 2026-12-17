@@ -33,10 +33,10 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
   copy next to the original, e.g. `notes (redacted).txt` (then `notes (redacted 2).txt`, and so on), and leaves the
   original file unchanged. A notification tells the user when the copy is ready or why it failed. Files are read and
   written as the user who started the action, so Nextcloud's usual file permissions apply. A redacted copy is never
-  redacted again: when the original has changed since, a new copy is written next to the older one, which stays
-  until it is deleted. The language of the text decides which recognizers run; identifiers that only the other
-  supported language's recognizers know, such as a German passport number in an English letter, are redacted as
-  well.
+  redacted again. A file whose redacted copy was made from its current content is skipped; when the original has
+  changed since, a new copy is written next to the older one, which stays until it is deleted. The language of the
+  text decides which recognizers run; identifiers that only the other supported language's recognizers know, such
+  as a German passport number in an English letter, are redacted as well.
 - **"Pseudonymize text" action in Files.** It does the same as the `reversible` mode of the redact task, for a file: it
   saves a pseudonymized copy next to the original, e.g. `notes (pseudonymized).txt`, together with the mapping from its
   placeholders to the original values in a JSON file beside it, `notes (pseudonymized).txt.mapping.json`. The mapping
@@ -67,6 +67,8 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
 - **Configurable detection.** Administrators can set a confidence threshold, ignore entity types and allow-list
   patterns under Administration settings (Assistant), with environment-variable fallbacks. See
   [Configuration](#configuration).
+- **Logs to Nextcloud.** The app's log lines, such as the failure of a task or a Files action, are sent to the
+  Nextcloud log, at the log level Nextcloud is set to.
 
 ## Configuration
 
@@ -134,10 +136,14 @@ Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see P
   takes several seconds longer while the detection models load.
 - **Entities split across chunks may be missed.** In texts longer than 10,000 characters, an entity that happens to
   span a chunk boundary may not be detected. Chunks are split at line breaks or spaces to make this rare.
+- **Copies made by 0.1.0 are not recognised as up to date.** After an upgrade from 0.1.0, the first "Redact text" or
+  "Redact all text files" action on a file that already has a redacted copy writes one more numbered copy next to it.
+- **Uninstalling leaves records behind.** The app keeps one small record per redacted file in Nextcloud's app
+  configuration, and uninstalling the app does not remove these records.
 
 ## Requirements
 
-- Nextcloud server version 31 or later with [AppAPI](https://github.com/nextcloud/app_api) and a configured deploy daemon.
+- Nextcloud server version 31 to 36 with [AppAPI](https://github.com/nextcloud/app_api) and a configured deploy daemon.
 - The image is built for CPUs; GPUs are not supported at this time.
 
 ## Development
