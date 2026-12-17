@@ -115,6 +115,18 @@ Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see P
 
 ![Redact text action in the Files action menu, next to previously created redacted copies](screenshots/screenshot_file_action.png)
 
+![Redact sensitive text task in reversible mode, with each PII entity replaced by a numbered placeholder](screenshots/screenshot_assistant_reversible.png)
+
+![Mapping output of the reversible mode, from each numbered placeholder to its original value](screenshots/screenshot_assistant_reversible_mapping.png)
+
+![Redact all text files and Pseudonymize all text files actions in the action menu of a folder](screenshots/screenshot_folder_action.png)
+
+![Notifications summing up two runs of the Redact all text files action: one redacted 6 files, the next skipped the 12 files that were up to date or already redacted copies](screenshots/screenshot_folder_notification.png)
+
+![Folder with a redacted copy next to each text file after the Redact all text files action](screenshots/screenshot_folder_redacted_copies.png)
+
+![Redacted copy of a text file opened in Nextcloud, with placeholders in place of the names, date, IBAN, e-mail address and phone number](screenshots/screenshot_redacted_file.png)
+
 ## Limitations
 
 - **Currently supports English and German only.** Texts in other languages are analyzed with the English model and
