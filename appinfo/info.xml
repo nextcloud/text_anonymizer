@@ -45,9 +45,12 @@ Powered by [Presidio](https://presidio.dataprivacystack.org/) and the [GLiNER PI
 	<website>https://github.com/nextcloud/text_anonymizer</website>
 	<bugs>https://github.com/nextcloud/text_anonymizer/issues</bugs>
 	<repository type="git">https://github.com/nextcloud/text_anonymizer</repository>
-	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_assistant_redact.png</screenshot>
-	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_assistant_detect.png</screenshot>
-	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_file_action.png</screenshot>
+	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_assistant_reversible.png</screenshot>
+	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_assistant_reversible_mapping.png</screenshot>
+	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_folder_action.png</screenshot>
+	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_folder_notification.png</screenshot>
+	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_folder_redacted_copies.png</screenshot>
+	<screenshot>https://raw.githubusercontent.com/nextcloud/text_anonymizer/main/screenshots/screenshot_redacted_file.png</screenshot>
 	<dependencies>
 		<nextcloud min-version="31" max-version="36"/>
 	</dependencies>

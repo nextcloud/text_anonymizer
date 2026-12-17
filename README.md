@@ -109,12 +109,6 @@ Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see P
 
 ## Screenshots
 
-![Redact sensitive text task in the Nextcloud Assistant, with each PII entity replaced by a placeholder](screenshots/screenshot_assistant_redact.png)
-
-![Detect sensitive text task in the Nextcloud Assistant, listing the PII entities found in a sample text](screenshots/screenshot_assistant_detect.png)
-
-![Redact text action in the Files action menu, next to previously created redacted copies](screenshots/screenshot_file_action.png)
-
 ![Redact sensitive text task in reversible mode, with each PII entity replaced by a numbered placeholder](screenshots/screenshot_assistant_reversible.png)
 
 ![Mapping output of the reversible mode, from each numbered placeholder to its original value](screenshots/screenshot_assistant_reversible_mapping.png)
