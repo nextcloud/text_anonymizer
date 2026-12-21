@@ -210,7 +210,9 @@ def test_pseudonymize_file_removes_the_copy_when_the_mapping_fails(monkeypatch):
 
     nc.files.delete.assert_called_once_with("/dir/notes (pseudonymized).txt")
     nc.log.assert_called_once()
-    nc.notifications.create.assert_called_once_with("Could not pseudonymize notes.txt", "An unexpected error occurred.")
+    nc.notifications.create.assert_called_once_with(
+        "Could not pseudonymize notes.txt", "Nextcloud could not be reached or is busy. Try again later."
+    )
 
 
 def test_pseudonymize_file_when_the_copy_cannot_be_removed(monkeypatch, caplog):
@@ -240,7 +242,9 @@ def test_pseudonymize_file_writes_no_mapping_when_the_copy_fails(monkeypatch):
 
     assert nc.files.upload.call_count == 1
     nc.files.delete.assert_not_called()
-    nc.notifications.create.assert_called_once_with("Could not pseudonymize notes.txt", "An unexpected error occurred.")
+    nc.notifications.create.assert_called_once_with(
+        "Could not pseudonymize notes.txt", "You do not have permission for this in this folder."
+    )
 
 
 @pytest.mark.parametrize("is_dir", [None, True])
@@ -355,7 +359,10 @@ def test_redact_file_unexpected_error():
     main.redact_file(nc, make_file_info())
 
     nc.log.assert_called_once()
-    nc.notifications.create.assert_called_once_with("Could not redact notes.txt", "An unexpected error occurred.")
+    nc.notifications.create.assert_called_once_with(
+        "Could not redact notes.txt",
+        "An unexpected error occurred. The administrator can find the details in the Nextcloud log.",
+    )
 
 
 def in_both_together(step):
@@ -523,7 +530,9 @@ def test_files_action_reports_a_decode_error_after_the_decoding_as_a_failure(mon
     handler(nc, make_file_info())
 
     nc.log.assert_called_once()
-    nc.notifications.create.assert_called_once_with(subject, "An unexpected error occurred.")
+    nc.notifications.create.assert_called_once_with(
+        subject, "An unexpected error occurred. The administrator can find the details in the Nextcloud log."
+    )
 
 
 @pytest.mark.parametrize(
@@ -570,7 +579,9 @@ def test_file_action_does_not_blame_the_folder_for_a_lookup_that_fails(monkeypat
     main.pseudonymize_file(nc, make_file_info())
 
     nc.files.download.assert_not_called()
-    nc.notifications.create.assert_called_once_with("Could not pseudonymize notes.txt", "An unexpected error occurred.")
+    nc.notifications.create.assert_called_once_with(
+        "Could not pseudonymize notes.txt", "Nextcloud could not be reached or is busy. Try again later."
+    )
     nc.log.assert_called_once_with(LogLvl.ERROR, "Failed to pseudonymize file 42: [503] Server error")
 
 
