@@ -8,8 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from fakes import set_engines
-from nc_py_api import NextcloudException
+from fakes import find_the_root_folder, set_engines
 from nc_py_api.files import ActionFileInfo
 
 import anonymizer
@@ -71,7 +70,7 @@ def test_the_pseudonymize_action_detects_with_the_settings_of_the_action(monkeyp
     node.user_path = "/notes.txt"
     node.info.size = len(TEXT)
     nc.files.download.return_value = TEXT.encode()
-    nc.files.by_path.side_effect = NextcloudException(404, "Not Found")
+    nc.files.by_path.side_effect = find_the_root_folder
     info = ActionFileInfo(
         fileId=42,
         name="notes.txt",
@@ -132,7 +131,7 @@ def test_the_pseudonymize_action_leaves_an_ignored_entity_type_in_the_file_and_o
     node.user_path = "/notes.txt"
     node.info.size = len(text)
     nc.files.download.return_value = text.encode()
-    nc.files.by_path.side_effect = NextcloudException(404, "Not Found")
+    nc.files.by_path.side_effect = find_the_root_folder
     info = ActionFileInfo(
         fileId=42,
         name="notes.txt",

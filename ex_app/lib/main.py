@@ -3,6 +3,8 @@
 
 """ExApp server providing TaskProcessing tasks and Files actions for detecting, redacting and pseudonymizing PII."""
 
+# pylint: disable=too-many-lines
+
 import asyncio
 import functools
 import json
@@ -681,6 +683,22 @@ def redact_in_its_language(text: str, settings: Settings | None = None) -> str:
     return redact_text(text, language=None, foreign_identifiers=True, settings=settings)
 
 
+def parent_allows_a_copy(nc: NextcloudApp, node) -> bool:
+    """Whether a copy of ``node`` can be written next to it: its folder exists and a file can be created in it.
+
+    ``is_creatable`` is false for every file, so the folder is asked. A folder that is not found allows nothing;
+    any other failure of the lookup is raised.
+    """
+    try:
+        parent = nc.files.by_path(posixpath.dirname(node.user_path))
+    except NextcloudException as e:
+        if e.status_code != 404:  # WebDAV answers 404 for a missing path with a plain NextcloudException
+            raise
+        LOGGER.debug("The folder of %s cannot be read: %s", node.user_path, e)
+        return False
+    return parent is not None and parent.is_creatable
+
+
 def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
     """Write a redacted copy of the file next to the original and notify the user of the outcome."""
     failure = f"Could not redact {file_info.name}"
@@ -691,6 +709,10 @@ def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
             return
         if batch.is_redacted_copy(node.user_path):
             nc.notifications.create(f"{node.name} is already a redacted copy")
+            return
+        if not parent_allows_a_copy(nc, node):
+            LOGGER.warning("Not redacting %s: no file can be created in this folder", node.user_path)
+            notify(nc, failure, "No file can be created in this folder, so no redacted copy can be written.")
             return
         try:
             copy_path = redact_file_copy(
@@ -718,6 +740,10 @@ def pseudonymize_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
         node = nc.files.by_id(file_info.fileId)
         if node is None or node.is_dir:
             notify(nc, failure, "The file could not be found.")
+            return
+        if not parent_allows_a_copy(nc, node):
+            LOGGER.warning("Not pseudonymizing %s: no file can be created in this folder", node.user_path)
+            notify(nc, failure, "No file can be created in this folder, so no pseudonymized copy can be written.")
             return
         copy_path, mapping_path = pseudonymize_node(nc, node, _resolve_action_settings(nc))
     except OversizeFileError as e:

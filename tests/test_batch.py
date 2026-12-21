@@ -68,8 +68,15 @@ class FakeFiles:
         self.downloads: list[str] = []
         #: Folders whose listing fails, as it does for an external storage that is unavailable.
         self.unlistable: set[str] = set()
+        #: Every path asked for by ``by_path``, in order: a lookup is a request too.
+        self.by_path_log: list[str] = []
         self._next_id = 1000
         self._next_etag = 0
+        #: The root folder, which ``nodes`` does not key, so that a listing of the root does not list it. It allows a
+        #: copy, as the root of a user does.
+        self.root = FsNode(
+            "files/admin/", fileid=1, file_id=self._full_id(1), mimetype="httpd/unix-directory", permissions="RGDNVCK"
+        )
 
     def add_dir(self, user_path: str, permissions: str = "RGDNVCK") -> FsNode:
         dir_path = user_path.rstrip("/") + "/"
@@ -126,9 +133,14 @@ class FakeFiles:
         return None
 
     def by_path(self, user_path: str) -> FsNode:
-        if user_path not in self.nodes:
-            raise NextcloudException(404, "Not Found")
-        return self.nodes[user_path]
+        self.by_path_log.append(user_path)
+        # A folder is keyed with its trailing slash, as a user path gives it; the root has no key.
+        for key in (user_path, user_path.strip("/") + "/"):
+            if key in self.nodes:
+                return self.nodes[key]
+        if not user_path.strip("/"):
+            return self.root
+        raise NextcloudException(404, "Not Found")
 
     def download(self, node: FsNode) -> bytes:
         self.downloads.append(node.user_path)
@@ -1048,6 +1060,38 @@ def test_files_action_accepts_the_folder_file_type(monkeypatch):
 
 def fake_pseudonymize(text: str, **kwargs) -> tuple[str, dict[str, str]]:
     return text.replace("John", "<PERSON_1>"), {"<PERSON_1>": "John"} if "John" in text else {}
+
+
+@pytest.mark.parametrize("action", [main.redact_file, main.pseudonymize_file])
+def test_file_action_refuses_a_file_where_no_copy_can_be_written(monkeypatch, action):
+    """With the shape of a real node, whose user path has no leading slash: its folder is asked for as ``dir``."""
+    nc = FakeNc()
+    nc.files.add_dir("dir", permissions="RGDNV")  # no CK: a file is read there, and none created
+    node = nc.files.add_file("dir/notes.txt", b"Hi John", "text/plain")
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    monkeypatch.setattr(batch, "pseudonymize_text", fake_pseudonymize)
+
+    action(nc, action_info(node, "file"))
+
+    assert nc.files.by_path_log == ["dir"]
+    assert nc.files.downloads == [] and nc.files.uploads == {}
+    assert len(nc.notifications.created) == 1
+    assert "No file can be created in this folder" in nc.notifications.created[0][1]
+
+
+@pytest.mark.parametrize("action", [main.redact_file, main.pseudonymize_file])
+def test_file_action_at_the_root_asks_for_the_root_as_the_empty_path_and_writes_the_copy(monkeypatch, action):
+    """A node at the root has the user path ``notes.txt``: its folder is asked for as ``""``, before the copy's name."""
+    nc = FakeNc()
+    node = nc.files.add_file("notes.txt", b"Hi John", "text/plain")
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    monkeypatch.setattr(batch, "pseudonymize_text", fake_pseudonymize)
+
+    action(nc, action_info(node, "file"))
+
+    assert nc.files.by_path_log[0] == ""
+    assert nc.files.downloads == ["notes.txt"] and nc.files.uploads
+    assert len(nc.notifications.created) == 1 and "copy of notes.txt saved as" in nc.notifications.created[0][0]
 
 
 def test_pseudonymize_folder_writes_a_copy_and_a_mapping_next_to_each_text_file(monkeypatch):
