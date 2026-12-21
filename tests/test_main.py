@@ -14,10 +14,11 @@ import batch
 import main
 import pytest
 from config import ADMIN_CONFIG_KEYS, ENV_SCORE_THRESHOLD, Settings
+from fastapi import BackgroundTasks
 from fakes import make_async_nc
 from nc_py_api import NextcloudException
 from nc_py_api.ex_app import LogLvl
-from nc_py_api.files import ActionFileInfo
+from nc_py_api.files import ActionFileInfo, ActionFileInfoEx
 
 
 def make_nc(existing_paths=(), folder=None):
@@ -87,14 +88,14 @@ class FolderNc:
         self.store[path] = content
 
 
-def make_file_info(file_id=42, name="notes.txt"):
+def make_file_info(file_id=42, name="notes.txt", directory="/", file_type="file"):
     return ActionFileInfo(
         fileId=file_id,
         name=name,
-        directory="/",
+        directory=directory,
         etag="",
-        mime="text/plain",
-        fileType="file",
+        mime="httpd/unix-directory" if file_type == "dir" else "text/plain",
+        fileType=file_type,
         size=10,
         favorite="false",
         permissions=27,
@@ -603,6 +604,75 @@ def test_file_action_writes_the_copy_where_the_folder_allows_one(monkeypatch, ha
 
     assert [call.args[0] for call in nc.files.upload.call_args_list] == written
     assert [call.args[0] for call in nc.notifications.create.call_args_list] == [announced]
+
+
+def make_node_info(path: str) -> ActionFileInfo:
+    """An ``ActionFileInfo`` for the node at ``path``; ``path`` ends in a slash for a folder."""
+    directory, _, name = path.rstrip("/").rpartition("/")
+    return make_file_info(name=name, directory=directory or "/", file_type="dir" if path.endswith("/") else "file")
+
+
+def make_selection_nc(folders: dict[str, bool | Exception]) -> MagicMock:
+    """A mocked ``NextcloudApp`` whose ``by_path`` answers each folder of ``folders``: its value, or 404."""
+    nc = MagicMock()
+
+    def by_path(path):
+        if path not in folders:
+            raise NextcloudException(404, "Not Found")
+        if isinstance(folders[path], Exception):
+            raise folders[path]
+        return SimpleNamespace(is_creatable=folders[path])
+
+    nc.files.by_path.side_effect = by_path
+    return nc
+
+
+@pytest.mark.parametrize(
+    ("selection", "folders", "no_copy", "asked"),
+    [
+        (["/ro/a.txt", "/ro/b.txt", "/share/"], {"/ro": False, "/share": False}, True, ["/ro", "/share"]),
+        (["/notes.txt"], {"/": False}, True, ["/"]),  # the root is asked as "/", where a handler asks for ""
+        (["/ro/a.txt", "/own/b.txt"], {"/ro": False, "/own": True}, False, ["/ro", "/own"]),
+        (["/ro/a.txt"], {"/ro": NextcloudException(503, "Server error")}, False, ["/ro"]),
+        (["/ro/a.txt"], {"/ro": RuntimeError("boom")}, False, ["/ro"]),  # so is a failure of the check itself
+        ([], {}, False, []),
+    ],
+)
+def test_no_copy_is_possible_asks_each_folder_once_as_the_user(monkeypatch, selection, folders, no_copy, asked):
+    """A file needs its folder and a folder is asked itself, each once; a lookup that fails is no refusal."""
+    nc = make_selection_nc(folders)
+    monkeypatch.setattr(main, "NextcloudApp", lambda: nc)
+
+    assert main.no_copy_is_possible("alice", [make_node_info(path) for path in selection]) is no_copy
+
+    assert [call.args[0] for call in nc.files.by_path.call_args_list] == asked
+    if asked:
+        nc.set_user.assert_called_once_with("alice")
+
+
+def make_route_nc(user: str) -> SimpleNamespace:
+    """A stand-in for the ``AsyncNextcloudApp`` of a route: its ``user`` is awaited and answers ``user``."""
+    async def current_user():
+        return user
+
+    return SimpleNamespace(user=current_user())
+
+
+@pytest.mark.parametrize(
+    ("action", "queued"),
+    [(main.redact_file_action, main.redact_files), (main.pseudonymize_file_action, main.pseudonymize_files)],
+)
+@pytest.mark.parametrize(("creatable", "status"), [(False, 403), (True, 200)])
+def test_files_action_answers_403_when_no_copy_is_possible(monkeypatch, action, queued, creatable, status):
+    """The work is queued whatever the check answers: the handlers tell the user what was refused."""
+    monkeypatch.setattr(main, "NextcloudApp", lambda: make_selection_nc({"/ro": creatable}))
+    background_tasks = BackgroundTasks()
+    files = ActionFileInfoEx(files=[make_node_info("/ro/notes.txt")])
+
+    response = asyncio.run(action(files, make_route_nc("alice"), background_tasks))
+
+    assert response.status_code == status
+    assert [(task.func, task.args) for task in background_tasks.tasks] == [(queued, ("alice", files.files))]
 
 
 def test_enabled_handler_registers_features(events):
