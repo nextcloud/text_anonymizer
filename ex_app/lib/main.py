@@ -683,20 +683,28 @@ def redact_in_its_language(text: str, settings: Settings | None = None) -> str:
     return redact_text(text, language=None, foreign_identifiers=True, settings=settings)
 
 
-def parent_allows_a_copy(nc: NextcloudApp, node) -> bool:
-    """Whether a copy of ``node`` can be written next to it: its folder exists and a file can be created in it.
+def folder_allows_a_copy(nc: NextcloudApp, path: str, *, node_path: str | None = None) -> bool:
+    """Whether a copy can be written in the folder ``path``: it exists and a file can be created in it.
 
-    ``is_creatable`` is false for every file, so the folder is asked. A folder that is not found allows nothing;
-    any other failure of the lookup is raised.
+    A folder that is not found allows nothing; any other failure of the lookup is raised. The log line of a
+    folder that is not found names ``node_path``, the node whose folder is asked, or else the folder.
     """
     try:
-        parent = nc.files.by_path(posixpath.dirname(node.user_path))
+        folder = nc.files.by_path(path)
     except NextcloudException as e:
         if e.status_code != 404:  # WebDAV answers 404 for a missing path with a plain NextcloudException
             raise
-        LOGGER.debug("The folder of %s cannot be read: %s", node.user_path, e)
+        LOGGER.debug("The folder of %s cannot be read: %s", node_path or path, e)
         return False
-    return parent is not None and parent.is_creatable
+    return folder is not None and folder.is_creatable
+
+
+def parent_allows_a_copy(nc: NextcloudApp, node) -> bool:
+    """Whether a copy of ``node`` can be written next to it: its folder exists and a file can be created in it.
+
+    ``is_creatable`` is false for every file, so the folder is asked.
+    """
+    return folder_allows_a_copy(nc, posixpath.dirname(node.user_path), node_path=node.user_path)
 
 
 def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
@@ -951,14 +959,55 @@ def pseudonymize_files(user_id: str, files: list[ActionFileInfo]) -> None:
     process_files(user_id, files, pseudonymize_file_or_folder, "pseudonymized")
 
 
+def _folder_to_ask(file_info: ActionFileInfo) -> str:
+    """The folder that must allow a copy for ``file_info``: a folder itself, as its action asks; else the file's."""
+    path = posixpath.join(file_info.directory, file_info.name)
+    return path if is_folder(file_info) else posixpath.dirname(path)
+
+
+def no_copy_is_possible(user_id: str, files: list[ActionFileInfo]) -> bool:
+    """Whether no copy can be written for or in any node of ``files``, asked as the user who chose the action.
+
+    Each folder is asked once. A lookup that fails in any other way than by a 404 is no refusal: the answer is
+    False and the action decides, as it does without this check.
+    """
+    if not files:
+        return False
+    folders = dict.fromkeys(_folder_to_ask(file_info) for file_info in files)
+    try:
+        nc = NextcloudApp()
+        nc.set_user(user_id)
+        return all(not folder_allows_a_copy(nc, folder) for folder in folders)
+    except Exception as e:
+        LOGGER.debug("The folders %s cannot be asked, the action decides: %s", list(folders), e)
+        return False
+
+
+async def answer_files_action(
+    nc: AsyncNextcloudApp,
+    files: list[ActionFileInfo],
+    process: Callable[[str, list[ActionFileInfo]], None],
+    background_tasks: BackgroundTasks,
+) -> JSONResponse:
+    """Queue ``process`` on ``files`` for the user who asked; answer 403 when no copy can be written at all.
+
+    An answer that is not an error stands for an accepted action. The task is queued first, whatever the check finds:
+    its handlers tell the user what was refused. The check asks Nextcloud, so it runs in a worker thread.
+    """
+    user_id = await nc.user
+    background_tasks.add_task(process, user_id, files)
+    if await asyncio.to_thread(no_copy_is_possible, user_id, files):
+        return JSONResponse(content={}, status_code=403)
+    return JSONResponse(content={})
+
+
 @APP.post(REDACT_FILE_ACTION_HANDLER)
 async def redact_file_action(
     files: ActionFileInfoEx,
     nc: Annotated[AsyncNextcloudApp, Depends(anc_app)],
     background_tasks: BackgroundTasks,
 ):
-    background_tasks.add_task(redact_files, await nc.user, files.files)
-    return JSONResponse(content={})
+    return await answer_files_action(nc, files.files, redact_files, background_tasks)
 
 
 @APP.post(PSEUDONYMIZE_FILE_ACTION_HANDLER)
@@ -967,8 +1016,7 @@ async def pseudonymize_file_action(
     nc: Annotated[AsyncNextcloudApp, Depends(anc_app)],
     background_tasks: BackgroundTasks,
 ):
-    background_tasks.add_task(pseudonymize_files, await nc.user, files.files)
-    return JSONResponse(content={})
+    return await answer_files_action(nc, files.files, pseudonymize_files, background_tasks)
 
 
 def enabled_handler(enabled: bool, nc: NextcloudApp) -> str:
