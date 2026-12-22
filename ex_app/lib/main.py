@@ -730,7 +730,7 @@ def redact_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
         notify(nc, f"Redacted copy of {node.name} saved as {posixpath.basename(copy_path)}")
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to redact file {file_info.fileId}: {e}")
-        notify(nc, failure, "An unexpected error occurred.")
+        notify(nc, failure, batch.failure_message(e))
 
 
 def pseudonymize_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
@@ -763,7 +763,7 @@ def pseudonymize_file(nc: NextcloudApp, file_info: ActionFileInfo) -> None:
         return
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to pseudonymize file {file_info.fileId}: {e}")
-        notify(nc, failure, "An unexpected error occurred.")
+        notify(nc, failure, batch.failure_message(e))
         return
     notify(
         nc,
@@ -803,7 +803,7 @@ def redact_folder_action(nc: NextcloudApp, dir_info: ActionFileInfo) -> None:
         notify_batch_summary(nc, report)
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to redact text files in {dir_info.fileId}: {e}")
-        notify(nc, failure, "An unexpected error occurred.")
+        notify(nc, failure, batch.failure_message(e))
 
 
 def pseudonymize_folder_action(nc: NextcloudApp, dir_info: ActionFileInfo) -> None:
@@ -827,7 +827,7 @@ def pseudonymize_folder_action(nc: NextcloudApp, dir_info: ActionFileInfo) -> No
         notify_batch_summary(nc, report, done="pseudonymized", wanted="text files to pseudonymize")
     except Exception as e:
         nc.log(LogLvl.ERROR, f"Failed to pseudonymize text files in {dir_info.fileId}: {e}")
-        notify(nc, failure, "An unexpected error occurred.")
+        notify(nc, failure, batch.failure_message(e))
 
 
 def is_folder(file_info: ActionFileInfo) -> bool:

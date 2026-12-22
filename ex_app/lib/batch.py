@@ -27,6 +27,34 @@ LOGGER = logging.getLogger(__name__)
 # refused or broken connection, a protocol error or the timeout of a WebDAV request.
 REQUEST_ERRORS = (NextcloudException, RequestException)
 
+# The sentence of a notification for a request that failed, by what went wrong. A notification is fetched by every
+# client of the user, so it never carries the text of the exception: that names the user and the path of the request
+# and goes to the log of Nextcloud.
+FAILURE_SENTENCES = {
+    403: "You do not have permission for this in this folder.",
+    423: "The file is locked. Try again later.",
+    507: "There is not enough free space for the copy.",
+    404: "The file or its folder no longer exists.",
+    409: "The file or its folder no longer exists.",
+}
+UNREACHABLE = "Nextcloud could not be reached or is busy. Try again later."
+UNEXPECTED = "An unexpected error occurred. The administrator can find the details in the Nextcloud log."
+
+
+def failure_message(error: Exception) -> str:
+    """The sentence a Files action notifies the user with when a request fails with ``error``."""
+    if isinstance(error, NextcloudException):
+        if error.status_code in FAILURE_SENTENCES:
+            return FAILURE_SENTENCES[error.status_code]
+        # 408 is the read timeout of an OCS request, raised as a NextcloudException; 429 is too many requests.
+        if error.status_code >= 500 or error.status_code in (408, 429):
+            return UNREACHABLE
+        return UNEXPECTED
+    if isinstance(error, RequestException):
+        return UNREACHABLE
+    return UNEXPECTED
+
+
 # Redacting a file of this size takes minutes and would monopolize the worker, so larger files are skipped.
 DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MiB
 MAX_FILE_BYTES_ENV = "TEXT_ANONYMIZER_MAX_FILE_BYTES"

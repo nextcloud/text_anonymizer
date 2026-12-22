@@ -481,7 +481,12 @@ def test_a_bug_in_the_reading_of_the_records_still_ends_the_run(monkeypatch, cap
         redact_folder(nc, docs, redact=fake_redact, max_bytes=NO_LIMIT)
     assert nc.files.uploads == {} and caplog.records == []
     main.redact_folder_action(nc, action_info(docs, "dir"))
-    assert nc.notifications.created == [("Could not redact text files in docs", "An unexpected error occurred.")]
+    assert nc.notifications.created == [
+        (
+            "Could not redact text files in docs",
+            "An unexpected error occurred. The administrator can find the details in the Nextcloud log.",
+        )
+    ]
     assert nc.logs == [(LogLvl.ERROR, "Failed to redact text files in 1000: bug")]
 
 
@@ -507,6 +512,105 @@ def test_the_errors_of_the_http_client_are_what_a_failing_request_raises(monkeyp
         warnings.simplefilter("ignore", DeprecationWarning)
         batch.copy_records(NextcloudApp(), [node])
     assert isinstance(raised.value, niquests.ConnectionError)
+
+
+# What a notification says about a failed request to Nextcloud, by what went wrong.
+NO_PERMISSION = "You do not have permission for this in this folder."
+LOCKED = "The file is locked. Try again later."
+NO_SPACE = "There is not enough free space for the copy."
+GONE = "The file or its folder no longer exists."
+UNREACHABLE = "Nextcloud could not be reached or is busy. Try again later."
+UNEXPECTED = "An unexpected error occurred. The administrator can find the details in the Nextcloud log."
+
+WHAT_WENT_WRONG = [
+    pytest.param(NextcloudException(403, "Forbidden"), NO_PERMISSION, id="403"),
+    pytest.param(NextcloudException(423, "Locked"), LOCKED, id="423"),
+    pytest.param(NextcloudException(507, "Insufficient Storage"), NO_SPACE, id="507"),
+    pytest.param(NextcloudException(404, "Not Found"), GONE, id="404"),
+    pytest.param(NextcloudException(409, "Conflict"), GONE, id="409"),
+    pytest.param(NextcloudException(408, "Request Timeout"), UNREACHABLE, id="408"),
+    pytest.param(NextcloudException(429, "Too Many Requests"), UNREACHABLE, id="429"),
+    pytest.param(niquests.ReadTimeout("read timed out"), UNREACHABLE, id="read-timeout"),
+    pytest.param(NextcloudException(503, "Service Unavailable"), UNREACHABLE, id="503"),
+    pytest.param(RuntimeError("bug"), UNEXPECTED, id="bug"),
+]
+
+
+@pytest.mark.parametrize(("error", "sentence"), WHAT_WENT_WRONG)
+def test_failure_message_names_what_went_wrong(error, sentence):
+    assert batch.failure_message(error) == sentence
+
+
+def test_no_failure_message_names_the_user_or_the_path():
+    """No sentence names the user or the path, which the text of the exception carries to every client of the user."""
+    detail = "upload: user=alice, path=/dir/notes (redacted).txt, size=12"
+    errors = [
+        NextcloudException(status, "reason", info=detail) for status in (401, 403, 404, 409, 412, 423, 500, 503, 507)
+    ]
+    errors += [niquests.ReadTimeout(detail), RuntimeError(detail)]
+
+    sentences = {batch.failure_message(error) for error in errors}
+
+    assert sentences == {NO_PERMISSION, LOCKED, NO_SPACE, GONE, UNREACHABLE, UNEXPECTED}
+
+
+@pytest.mark.parametrize(
+    ("handler", "failing", "subject", "logged"),
+    [
+        (main.redact_file, "upload", "Could not redact notes.txt", "Failed to redact file {id}: {error}"),
+        (
+            main.pseudonymize_file,
+            "upload",
+            "Could not pseudonymize notes.txt",
+            "Failed to pseudonymize file {id}: {error}",
+        ),
+        (
+            main.redact_folder_action,
+            "listdir",
+            "Could not redact text files in docs",
+            "Failed to redact text files in {id}: {error}",
+        ),
+        (
+            main.pseudonymize_folder_action,
+            "listdir",
+            "Could not pseudonymize text files in docs",
+            "Failed to pseudonymize text files in {id}: {error}",
+        ),
+    ],
+)
+@pytest.mark.parametrize(("error", "sentence"), WHAT_WENT_WRONG)
+def test_a_files_action_tells_the_user_what_went_wrong(monkeypatch, handler, failing, subject, logged, error, sentence):
+    """The notification says what went wrong and nothing about the user or the path; the log keeps the detail."""
+    nc = FakeNc()
+    monkeypatch.setattr(main, "redact_text", fake_redact)
+    monkeypatch.setattr(batch, "pseudonymize_text", fake_pseudonymize)
+    note = nc.files.add_file("notes.txt", b"Hi John", "text/plain")
+    docs = nc.files.add_dir("docs")
+    target = docs if failing == "listdir" else note
+
+    def fail(*_args):
+        raise error
+
+    setattr(nc.files, failing, fail)
+    handler(nc, action_info(target, "dir" if target is docs else "file"))
+
+    assert nc.notifications.created == [(subject, sentence)]
+    assert nc.logs == [(LogLvl.ERROR, logged.format(id=target.info.fileid, error=error))]
+
+
+def test_redact_file_tells_the_user_to_try_again_later_when_the_read_of_the_records_times_out():
+    """A read of the records over OCS that times out is a NextcloudException of 408: a failed request, not a bug."""
+    nc = FakeNc()
+    note = nc.files.add_file("notes.txt", b"Hi John", "text/plain")
+    timeout = NextcloudException(408, info="request: POST /ocs/v1.php/apps/app_api/api/v2/ex-app/config/get-values")
+    nc.appconfig_ex.unreadable.add(batch.record_key(note))
+    nc.appconfig_ex.read_error = timeout
+
+    main.redact_file(nc, action_info(note, "file"))
+
+    assert nc.notifications.created == [("Could not redact notes.txt", UNREACHABLE)]
+    assert nc.logs == [(LogLvl.ERROR, f"Failed to redact file {note.info.fileid}: {timeout}")]
+    assert nc.files.downloads == [] and nc.files.uploads == {}
 
 
 def test_batch_summary_notification_counts_and_no_file_names():
