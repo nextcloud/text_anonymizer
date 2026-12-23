@@ -373,28 +373,19 @@ CONTAINS_PII_PROVIDER = TaskProcessingProvider(
 )
 
 
-def _task_language(task_input: dict[str, Any]) -> str | None:
-    """The language the task asks for, or None to take the language of the text itself.
+def _run_on_input(analysis: Callable[..., Any], task_input: dict[str, Any], on_progress, settings) -> Any:
+    """Run ``analysis`` on the task's text in the language the task asks for.
 
-    A task without a language, or with ``auto``, is analyzed in the language of its text, as the declared shape
-    default says; a text in a language the app does not support is analyzed as English.
+    Without a language, or with ``auto``, the text decides its language and, as in the Files actions, the identifiers
+    only the other supported languages know count as well, e.g. a US social security number in a German text.
     """
     language = task_input.get("language") or LANGUAGE_AUTO
-    return None if language == LANGUAGE_AUTO else language
-
-
-def _run_on_input(analysis: Callable[..., Any], task_input: dict[str, Any], on_progress, settings) -> Any:
-    """Run ``analysis`` on the task's text in the language the task asks for, see :func:`_task_language`.
-
-    A text whose language is detected is analyzed as the Files actions analyze a file: the identifiers that only
-    the other supported languages know count as well, e.g. a US social security number in a German text.
-    """
-    language = _task_language(task_input)
+    detected = language == LANGUAGE_AUTO
     return analysis(
         task_input["input"],
-        language=language,
+        language=None if detected else language,
         on_progress=on_progress,
-        foreign_identifiers=language is None,
+        foreign_identifiers=detected,
         settings=settings,
     )
 
