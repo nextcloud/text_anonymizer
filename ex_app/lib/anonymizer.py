@@ -148,6 +148,12 @@ _GLINER_RETRY_RUNNING = False
 # The language detector is loaded once, under a lock of its own.
 _IDENTIFIER_LOCK = threading.Lock()
 _IDENTIFIER: LanguageIdentifier | None = None
+# The detector's label for text without linguistic content, such as a line of digits.
+NO_LANGUAGE = "zxx"
+# When the top label is not a supported language, the most probable supported language is taken only if it is at
+# least this fraction as probable as the top label and this many times as probable as every other supported language.
+RUNNER_UP_CLOSENESS = 0.5
+RUNNER_UP_LEAD = 2.5
 _KEEP_OPERATORS = {"DEFAULT": OperatorConfig("keep")}
 # Entity types that turn up in ordinary sentences without identifying anyone, so contains_pii does not count them.
 NON_IDENTIFYING_TYPES = frozenset({"DATE_TIME", "URL"})
@@ -536,13 +542,28 @@ def detect_language(text: str, supported: list[str]) -> str | None:
     A file has no language input, so its text decides which recognizers analyze it. The detector
     knows 139 languages: a text in a language the app does not support gets None like a text
     without words, and is analyzed as English.
+
+    A short text is often ranked as a close relative first, such as a German identifier with its
+    label as Luxembourgish, or as having no language when digits outweigh its words. The label for
+    no language is skipped, and when the first label left is not supported, the most probable
+    supported language is taken if it is close behind that label and clearly ahead of every other
+    supported language (see ``RUNNER_UP_CLOSENESS`` and ``RUNNER_UP_LEAD``).
     """
     global _IDENTIFIER
     with _IDENTIFIER_LOCK:
         if _IDENTIFIER is None:
             _IDENTIFIER = LanguageIdentifier.from_model_file(MODEL_FILE, norm_probs=True)
-        language = _IDENTIFIER.rank(text)[0][0]
-    return language if language in supported else None
+        ranking = [(label, p) for label, p in _IDENTIFIER.rank(text) if label != NO_LANGUAGE]
+    top, top_probability = ranking[0]
+    if top in supported:
+        return top
+    candidates = [(label, p) for label, p in ranking if label in supported]
+    if not candidates:
+        return None
+    (language, probability), others = candidates[0], candidates[1:]
+    close = probability >= RUNNER_UP_CLOSENESS * top_probability
+    ahead = all(probability >= RUNNER_UP_LEAD * p for _, p in others)
+    return language if close and ahead else None
 
 
 def _language_of(analyzer: AnalyzerEngine, text: str, language: str | None) -> str:

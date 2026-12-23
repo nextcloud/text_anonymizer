@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A very short German text, such as an identifier with its label, is detected as German more often. The detector
+  often ranks such a text as Luxembourgish, or as having no language when digits outweigh its words; German close
+  behind and well ahead of English now counts. This affects the Files actions and tasks without a language.
 - German licence plates (`DE_KFZ`) are matched with their case, so ordinary German phrases such as "ist um 10" no
   longer count as plates. Plates written in lowercase are no longer found.
 

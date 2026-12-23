@@ -48,6 +48,48 @@ def test_german_text_without_the_german_model_has_no_language():
     assert anonymizer.detect_language(GERMAN, ["en"]) is None
 
 
+# The detector ranks the first two as Luxembourgish and the third as having no language.
+SHORT_GERMAN = ["Rentenversicherungsnummer: 15070649C103", "Reisepass C01X00T47", "Steuer-IdNr. 86095742719"]
+
+
+@pytest.mark.parametrize("text", SHORT_GERMAN)
+def test_a_short_german_text_ranked_as_a_close_relative_is_german(text):
+    """German close behind the top label and well ahead of English makes the text German."""
+    assert anonymizer.detect_language(text, ["en", "de"]) == "de"
+    assert anonymizer.detect_language(text, ["en"]) is None
+
+
+@pytest.mark.parametrize(
+    "text", ["My name is John Smith", "Meeting at 10am", "Call me at 555-1234", "Thanks!", ENGLISH]
+)
+def test_a_short_english_text_is_english(text):
+    assert anonymizer.detect_language(text, ["en", "de"]) == "en"
+
+
+@pytest.mark.parametrize("text", ["Passport C01X00T47", "SSN 536-90-4399", "OK"])
+def test_german_level_with_english_does_not_make_a_text_german(text):
+    """In the flat ranking of a short English text, German being close to the top label is not enough."""
+    assert anonymizer.detect_language(text, ["en", "de"]) is None
+
+
+@pytest.mark.parametrize("text", ["Dank je wel voor je bestelling.", "Moien, wéi geet et?"])
+def test_a_relative_of_german_with_words_of_its_own_is_not_german(text):
+    """Dutch and Luxembourgish sentences rank German far behind their own language."""
+    assert anonymizer.detect_language(text, ["en", "de"]) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "entity"),
+    [("Reisepass L01X00T44", "DE_PASSPORT"), ("Rentenversicherungsnummer: 15070649C103", "DE_SOCIAL_SECURITY")],
+)
+def test_a_short_german_text_without_a_language_gets_the_german_recognizers(analyzer, text, entity):
+    """A task without a language analyzes a labelled German identifier in German."""
+    redacted = anonymizer.redact_text(text, language=None)
+
+    assert f"<{entity}>" in redacted
+    assert analyzer.calls == [("de", None, None, "de")]
+
+
 class CountingNlpEngine:
     """NlpEngine stand-in: a call of ``process_text`` is a run of that language's model."""
 
