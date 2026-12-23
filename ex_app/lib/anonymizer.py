@@ -20,7 +20,7 @@ from itertools import chain
 from pathlib import Path
 
 from config import Settings, filter_results
-from presidio_analyzer import AnalyzerEngine, PatternRecognizer, RecognizerResult
+from presidio_analyzer import AnalyzerEngine, EntityRecognizer, PatternRecognizer, RecognizerResult
 from presidio_analyzer.nlp_engine import NlpArtifacts, NlpEngineProvider
 from presidio_analyzer.predefined_recognizers import (
     CreditCardRecognizer,
@@ -115,6 +115,10 @@ GERMAN_RECOGNIZERS = (
 GLINER_SPACY_ENTITIES = ("NRP", "DATE_TIME")
 GLINER_SPACY_LANGUAGES = ("en",)
 # Presidio's default configuration registers the credit card recognizer for en, es, it and pl.
+# Presidio matches the German licence plate pattern regardless of case, so ordinary German phrases such as
+# "ist um 10" or "uns um 10" count as plates. Plates are written in capitals, so the pattern is matched with the
+# case it has: lowercase plates are no longer found.
+KFZ_REGEX_FLAGS = re.DOTALL | re.MULTILINE
 GERMAN_CARD_CONTEXT = [
     "kreditkarte",
     "kreditkartennummer",
@@ -352,6 +356,19 @@ def _nlp_configuration(languages: list[str]) -> dict:
     return configuration
 
 
+def german_recognizers() -> list[EntityRecognizer]:
+    """The recognizers added for German: Presidio's German pack, licence plates matched by case, and credit cards."""
+    recognizers: list[EntityRecognizer] = []
+    for recognizer_class in GERMAN_RECOGNIZERS:
+        recognizer = recognizer_class(supported_language="de")
+        if recognizer_class is DeKfzRecognizer:
+            # The recognizer takes no flags; Presidio compiles its patterns with these when it matches.
+            recognizer.global_regex_flags = KFZ_REGEX_FLAGS
+        recognizers.append(recognizer)
+    recognizers.append(CreditCardRecognizer(supported_language="de", context=GERMAN_CARD_CONTEXT))
+    return recognizers
+
+
 def _build_engines() -> tuple[AnalyzerEngine, AnonymizerEngine]:
     """Create the analyzer and anonymizer with the recognizer set for every supported language."""
     global _ENGINE_STATE
@@ -359,9 +376,8 @@ def _build_engines() -> tuple[AnalyzerEngine, AnonymizerEngine]:
     nlp_engine = NlpEngineProvider(nlp_configuration=_nlp_configuration(languages)).create_engine()
     analyzer = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=languages)
     if "de" in languages:
-        for recognizer in GERMAN_RECOGNIZERS:
-            analyzer.registry.add_recognizer(recognizer(supported_language="de"))
-        analyzer.registry.add_recognizer(CreditCardRecognizer(supported_language="de", context=GERMAN_CARD_CONTEXT))
+        for recognizer in german_recognizers():
+            analyzer.registry.add_recognizer(recognizer)
     # The spaCy engine keeps the recognizer configuration built above: the German recognizers
     # stay active whenever the German spaCy model is installed, so it differs from the GLiNER
     # engine only by the missing zero-shot model.
@@ -738,22 +754,32 @@ def _apply_settings(
 
 
 def detect_pii(
-    text: str, language: str = "en", on_progress: ProgressCallback | None = None, settings: Settings | None = None
+    text: str,
+    language: str | None = "en",
+    on_progress: ProgressCallback | None = None,
+    foreign_identifiers: bool = False,
+    settings: Settings | None = None,
 ) -> str:
     """List each distinct PII entity in ``text`` as a ``TYPE: value`` line, in order of first appearance.
 
     Overlapping entities are resolved the same way as in :func:`redact_text`, so the list matches what would be
-    redacted. Returns an empty string if no PII was found.
+    redacted. Returns an empty string if no PII was found. ``language=None`` takes the language of the text itself.
+    ``language`` and ``foreign_identifiers`` choose the recognizers as in :func:`redact_text`.
     """
     analyzer, anonymizer = _get_engines()
-    results = _apply_settings(_analyze(analyzer, text, language, on_progress), text, settings)
+    language = _language_of(analyzer, text, language)
+    results = _analyze(analyzer, text, language, on_progress, foreign_identifiers, settings)
     items = _resolve_overlaps(anonymizer, text, results)
     entities = dict.fromkeys((item.entity_type, item.text) for item in sorted(items, key=lambda item: item.start))
     return "\n".join(f"{entity_type}: {value}" for entity_type, value in entities)
 
 
 def contains_pii(
-    text: str, language: str = "en", on_progress: ProgressCallback | None = None, settings: Settings | None = None
+    text: str,
+    language: str | None = "en",
+    on_progress: ProgressCallback | None = None,
+    foreign_identifiers: bool = False,
+    settings: Settings | None = None,
 ) -> bool:
     """Return whether ``text`` holds an entity that can identify a person.
 
@@ -763,11 +789,19 @@ def contains_pii(
     left out of the resolution first, as the Presidio resolution would otherwise let the URL hide that entity, e.g.
     an email address in the link's query, which the other tasks report and replace only as part of the URL. The
     chunks after the first one holding a counted entity are not analyzed, and the progress is reported as complete.
+    ``language=None`` takes the language of the text itself. With ``foreign_identifiers``, the identifiers of the
+    other supported languages count as well, compared with the results of the text's language as in
+    :func:`redact_text`, chunk by chunk.
     """
     analyzer, anonymizer = _get_engines()
-    for start, end, chunk_results, _ in _analyze_chunks(analyzer, text, language, on_progress):
+    language = _language_of(analyzer, text, language)
+    for start, end, chunk_results, chunk_foreign in _analyze_chunks(
+        analyzer, text, language, on_progress, foreign_identifiers
+    ):
         chunk = text[start:end]
-        kept = _apply_settings(chunk_results, chunk, settings)
+        everything = list(chain(chunk_results, *chunk_foreign.values()))
+        kept_ids = set(map(id, _apply_settings(everything, chunk, settings)))
+        kept = _settled_results([(chunk_results, chunk_foreign)], kept_ids)
         items = _resolve_overlaps(anonymizer, chunk, _drop_outscored_urls(kept))
         if any(item.entity_type not in NON_IDENTIFYING_TYPES for item in items):
             # The chunks after this one are left out; the last chunk has reported 100 already.

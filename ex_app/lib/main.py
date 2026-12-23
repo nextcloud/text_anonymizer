@@ -77,16 +77,22 @@ from nc_py_api.files import ActionFileInfo, ActionFileInfoEx
 
 LOGGER = logging.getLogger(__name__)
 
-# Optional language selector shared by all task types; English is the default.
+# Optional language selector shared by all task types. By default the text decides its language, as it does for
+# the Files actions, so that callers such as automated workflows need not know it.
+LANGUAGE_AUTO = "auto"
 LANGUAGE_INPUT = ShapeDescriptor(
     name="language",
     description="Language of the text",
     shape_type=ShapeType.ENUM,
 )
 LANGUAGE_ENUM_VALUES = {
-    "language": [ShapeEnumValue(name="English", value="en"), ShapeEnumValue(name="Deutsch", value="de")],
+    "language": [
+        ShapeEnumValue(name="Detect automatically", value=LANGUAGE_AUTO),
+        ShapeEnumValue(name="English", value="en"),
+        ShapeEnumValue(name="Deutsch", value="de"),
+    ],
 }
-LANGUAGE_DEFAULTS = {"language": "en"}
+LANGUAGE_DEFAULTS = {"language": LANGUAGE_AUTO}
 
 
 # The app's log lines are sent to Nextcloud from a thread of their own, so that no thread that logs waits
@@ -368,9 +374,19 @@ CONTAINS_PII_PROVIDER = TaskProcessingProvider(
 
 
 def _run_on_input(analysis: Callable[..., Any], task_input: dict[str, Any], on_progress, settings) -> Any:
-    """Run ``analysis`` on the task's text in its language, which defaults to English (the declared shape default)."""
+    """Run ``analysis`` on the task's text in the language the task asks for.
+
+    Without a language, or with ``auto``, the text decides its language and, as in the Files actions, the identifiers
+    only the other supported languages know count as well, e.g. a US social security number in a German text.
+    """
+    language = task_input.get("language") or LANGUAGE_AUTO
+    detected = language == LANGUAGE_AUTO
     return analysis(
-        task_input["input"], language=task_input.get("language") or "en", on_progress=on_progress, settings=settings
+        task_input["input"],
+        language=None if detected else language,
+        on_progress=on_progress,
+        foreign_identifiers=detected,
+        settings=settings,
     )
 
 

@@ -12,6 +12,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The three task types take the language of their text by default, as the Files actions do: the language input has
+  a new first option, "Detect automatically" (`auto`), which is its default, and a task without a language is
+  analyzed the same way. As in the Files actions, a text whose language is detected is also checked for the
+  identifiers only the other supported language knows, e.g. a US social security number in a German text. A text in
+  a language other than English or German is analyzed as English, as before. Set `en` or `de` to keep the language
+  fixed and run only its recognizers; a task without a language was analyzed as English before.
+
+### Fixed
+
+- German licence plates (`DE_KFZ`) are matched with their case, so ordinary German phrases such as "ist um 10" no
+  longer count as plates. Plates written in lowercase are no longer found.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

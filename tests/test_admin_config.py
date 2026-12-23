@@ -397,7 +397,9 @@ def test_task_handlers_pass_the_settings_on(monkeypatch, task_type: str, functio
     assert main.TASK_HANDLERS[f"text_anonymizer:{task_type}"]({"input": "Alice met Bob."}, settings=settings) == {
         "output": "done"
     }
-    detect.assert_called_once_with("Alice met Bob.", language="en", on_progress=None, settings=settings)
+    detect.assert_called_once_with(
+        "Alice met Bob.", language=None, on_progress=None, foreign_identifiers=True, settings=settings
+    )
 
 
 def test_a_pattern_is_compiled_once_per_pattern_text(monkeypatch) -> None:

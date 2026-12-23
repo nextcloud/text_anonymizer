@@ -16,8 +16,9 @@ It uses [Presidio](https://presidio.dataprivacystack.org/) under the hood, with 
 
 ## Features
 
-- **Three TaskProcessing task types**, each with an optional language (English, the default, or German). Other apps and
-  users can call these through the Nextcloud TaskProcessing API, for example from the Assistant:
+- **Three TaskProcessing task types**, each with an optional language: detected from the text by default, or English or
+  German. Other apps and users can call these through the Nextcloud TaskProcessing API, for example from the Assistant
+  or an automated workflow that does not know the language of the text:
   - **Detect sensitive text** (`text_anonymizer:detect_pii`) lists each distinct PII entity found in the input as a
     `TYPE: value` line, in order of first appearance. The output is empty if nothing was found.
   - **Redact sensitive text** (`text_anonymizer:redact_pii`) replaces each PII entity with a placeholder naming its
@@ -117,6 +118,13 @@ Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see P
 
 - **Currently supports English and German only.** Texts in other languages are analyzed with the English model and
   recognizers, so many entities will be missed.
+- **The language is detected once per text.** A task without a language and the Files actions analyze the whole text
+  in its main language. With the spaCy engine, a German text that quotes English can miss an English date, such as a
+  written-out date of birth, as the German model has no date label; the GLiNER engine finds it. A very short text,
+  e.g. a single identifier with its label, is often not recognized as German and is then analyzed as English. The
+  other way round, a short English text with a German-looking name can be detected as German; with the spaCy engine an
+  English date or nationality in it is then missed, e.g. the date of birth in `Name: Peter Wagner, DOB March 12, 1980`,
+  while the GLiNER engine finds it. Set the language of the task when it is known.
 - **The GLiNER engine downloads its model.** About 1.2 GB are fetched from the Hugging Face Hub while the app is
   initialized and kept in the app's persistent storage. If the Hub is unreachable, the spaCy engine is used instead
   and the download is tried again later, after a minute at first and at most once an hour;
