@@ -29,9 +29,13 @@ class RecordingAnalyzer:
     def __init__(self) -> None:
         self.languages: list[str] = []
 
-    def analyze(self, text: str, language: str, nlp_artifacts=None) -> list[RecognizerResult]:
+    def analyze(self, text: str, language: str, nlp_artifacts=None, **_kwargs) -> list[RecognizerResult]:
         self.languages.append(language)
         return []
+
+    def get_supported_entities(self, language: str) -> list[str]:
+        # The same entities for every language, so a detected language runs no pass of another one.
+        return ["PERSON"]
 
 
 def _recording_analyzer(monkeypatch) -> RecordingAnalyzer:

@@ -384,9 +384,18 @@ def _task_language(task_input: dict[str, Any]) -> str | None:
 
 
 def _run_on_input(analysis: Callable[..., Any], task_input: dict[str, Any], on_progress, settings) -> Any:
-    """Run ``analysis`` on the task's text in the language the task asks for, see :func:`_task_language`."""
+    """Run ``analysis`` on the task's text in the language the task asks for, see :func:`_task_language`.
+
+    A text whose language is detected is analyzed as the Files actions analyze a file: the identifiers that only
+    the other supported languages know count as well, e.g. a US social security number in a German text.
+    """
+    language = _task_language(task_input)
     return analysis(
-        task_input["input"], language=_task_language(task_input), on_progress=on_progress, settings=settings
+        task_input["input"],
+        language=language,
+        on_progress=on_progress,
+        foreign_identifiers=language is None,
+        settings=settings,
     )
 
 
