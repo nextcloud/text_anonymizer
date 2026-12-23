@@ -19,6 +19,7 @@ from presidio_anonymizer import AnonymizerEngine
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ex_app" / "lib"))
 
 import anonymizer  # noqa: E402
+from config import Settings  # noqa: E402
 import main  # noqa: E402
 
 SSN = "536-90-4399"
@@ -48,10 +49,14 @@ class _Analyzer:
     nlp_engine = SimpleNamespace(process_text=lambda text, language: SimpleNamespace(language=language))
     registry = _Registry()
 
+    def __init__(self):
+        self.analyzed: list[str] = []
+
     def get_supported_entities(self, language=None):
         return list(self.entities[language])
 
     def analyze(self, text, language, entities=None, score_threshold=None, nlp_artifacts=None):
+        self.analyzed.append(text)
         wanted = entities if entities is not None else self.entities[language]
         if "US_SSN" not in wanted or SSN not in text:
             return []
@@ -60,8 +65,10 @@ class _Analyzer:
 
 
 @pytest.fixture(autouse=True)
-def _engines(monkeypatch):
-    monkeypatch.setattr(anonymizer, "_get_engines", lambda: (_Analyzer(), AnonymizerEngine()))
+def engines(monkeypatch):
+    analyzer = _Analyzer()
+    monkeypatch.setattr(anonymizer, "_get_engines", lambda: (analyzer, AnonymizerEngine()))
+    return analyzer
 
 
 def test_the_text_is_german():
@@ -92,10 +99,44 @@ def test_contains_with_a_detected_language_counts_an_identifier_of_another_langu
     assert output == {"contains_pii": "true"}
 
 
-def test_an_explicit_language_runs_its_own_recognizers_only():
+@pytest.mark.parametrize(
+    ("task_type", "task_input", "nothing_found"),
+    [
+        ("redact_pii", {"mode": "simple"}, {"output": GERMAN_WITH_SSN}),
+        ("redact_pii", {"mode": "reversible"}, {"output": GERMAN_WITH_SSN, "mapping": "{}"}),
+        ("detect_pii", {}, {"output": ""}),
+        ("contains_pii", {}, {"contains_pii": "false"}),
+    ],
+)
+def test_an_explicit_language_runs_its_own_recognizers_only(task_type, task_input, nothing_found):
     # A caller that names the language gets that language's recognizers, as before
-    output = main.TASK_HANDLERS["text_anonymizer:redact_pii"]({"input": GERMAN_WITH_SSN, "language": "de"})["output"]
-    assert SSN in output
+    handler = main.TASK_HANDLERS[f"text_anonymizer:{task_type}"]
+    assert handler({"input": GERMAN_WITH_SSN, "language": "de", **task_input}) == nothing_found
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [Settings(ignored_entity_types=frozenset({"US_SSN"})), Settings(score_threshold=0.8)],
+    ids=["ignored type", "score threshold"],
+)
+def test_contains_applies_the_settings_to_an_identifier_of_another_language(settings):
+    # contains_pii applies the settings in its own loop, chunk by chunk, so it is tested on its own here
+    output = main.TASK_HANDLERS["text_anonymizer:contains_pii"]({"input": GERMAN_WITH_SSN}, settings=settings)
+    assert output == {"contains_pii": "false"}
+
+
+def test_contains_stops_at_the_first_chunk_with_an_identifier_of_another_language(engines):
+    filler = "Wir treffen uns am Montag im Büro und besprechen den Vertrag ausführlich. " * 200
+    text = f"{GERMAN_WITH_SSN}\n{filler}\n{filler}"
+    assert len(text) > 2 * anonymizer.CHUNK_SIZE
+    progress: list[float] = []
+
+    output = main.TASK_HANDLERS["text_anonymizer:contains_pii"]({"input": text}, on_progress=progress.append)
+
+    assert output == {"contains_pii": "true"}
+    # Only the first chunk was analyzed, by the text's language and by the other one
+    assert all(analyzed.startswith(GERMAN_WITH_SSN) for analyzed in engines.analyzed)
+    assert progress[-1] == 100
 
 
 def _plates(text: str) -> list[str]:
