@@ -120,10 +120,12 @@ Entity types follow Presidio's names, e.g. `PERSON`, `URL` or `DATE_TIME` (see P
   recognizers, so many entities will be missed.
 - **The language is detected once per text.** A task without a language and the Files actions analyze the whole text
   in its main language. With the spaCy engine, a German text that quotes English can miss an English date, such as a
-  written-out date of birth, as the German model has no date label; the GLiNER engine finds it. A very short text,
-  e.g. a single identifier with its label, is often ranked as Luxembourgish or as having no language; it is analyzed
-  as German when German ranks close behind and well ahead of English, and as English otherwise. Set the language of
-  the task when it is known.
+  written-out date of birth, as the German model has no date label; the GLiNER engine finds it. A text is analyzed
+  as German only when German clearly beats English, and as English otherwise. A very short text can still get the
+  wrong language: a single identifier with its label, such as "Steuernummer: 12/345/67890", may be analyzed as
+  English, and a short English text with a German name, such as "Dear Mrs Schneider,", as German. With the spaCy
+  engine an English date or nationality in such a text is then missed, while the GLiNER engine finds it. Set the
+  language of the task when it is known.
 - **The GLiNER engine downloads its model.** About 1.2 GB are fetched from the Hugging Face Hub while the app is
   initialized and kept in the app's persistent storage. If the Hub is unreachable, the spaCy engine is used instead
   and the download is tried again later, after a minute at first and at most once an hour;

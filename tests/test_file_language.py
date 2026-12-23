@@ -72,6 +72,20 @@ def test_german_level_with_english_does_not_make_a_text_german(text):
     assert anonymizer.detect_language(text, ["en", "de"]) is None
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["Name: Peter Wagner, DOB March 12, 1980", "Jürgen Becker is an American", "Sabine Fischer lives in Boston"],
+)
+def test_a_german_name_does_not_make_a_short_english_text_german(text):
+    """The detector ranks these first as German, but German does not clearly beat English."""
+    assert anonymizer.detect_language(text, ["en", "de"]) in {"en", None}
+
+
+@pytest.mark.parametrize("text", ["Kunde: Anna Müller, Berlin", "Jürgen Becker ist Amerikaner"])
+def test_a_short_german_text_with_a_name_is_german(text):
+    assert anonymizer.detect_language(text, ["en", "de"]) == "de"
+
+
 @pytest.mark.parametrize("text", ["Dank je wel voor je bestelling.", "Moien, wéi geet et?"])
 def test_a_relative_of_german_with_words_of_its_own_is_not_german(text):
     """Dutch and Luxembourgish sentences rank German far behind their own language."""
