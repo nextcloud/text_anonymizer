@@ -4,6 +4,7 @@
 import asyncio
 import json
 import logging
+import posixpath
 import threading
 import time
 from types import SimpleNamespace
@@ -15,14 +16,24 @@ import pytest
 from config import ADMIN_CONFIG_KEYS, ENV_SCORE_THRESHOLD, Settings
 from fakes import make_async_nc
 from nc_py_api import NextcloudException
+from nc_py_api.ex_app import LogLvl
 from nc_py_api.files import ActionFileInfo
 
 
-def make_nc(existing_paths=()):
-    """Return a mocked ``NextcloudApp`` whose ``files.by_path`` only finds ``existing_paths``."""
+def make_nc(existing_paths=(), folder=None):
+    """Return a mocked ``NextcloudApp`` whose ``files.by_path`` finds ``existing_paths`` and the folder of its file.
+
+    The lookup of the folder of the file ``files.by_id`` answers ``folder``, a folder that allows a copy unless a
+    test gives one that allows none, or the error the lookup raises.
+    """
     nc = MagicMock()
 
     def by_path(path):
+        file = nc.files.by_id.return_value
+        if file is not None and path == posixpath.dirname(file.user_path):
+            if isinstance(folder, Exception):
+                raise folder
+            return MagicMock() if folder is None else folder
         if path not in existing_paths:
             raise NextcloudException(404, "Not Found")
         return MagicMock()
@@ -50,6 +61,8 @@ class FolderNc:
             )
             for file_id, (path, content) in enumerate(files.items(), start=1)
         }
+        #: The folders ``by_path`` finds besides the files; the root allows a copy unless a test says otherwise.
+        self.folders = {"/": SimpleNamespace(is_creatable=True)}
         self.uploads = []
         self.sent = []
         self.logs = []
@@ -61,6 +74,8 @@ class FolderNc:
         self.log = lambda level, content: self.logs.append(content)
 
     def by_path(self, path):
+        if path in self.folders:
+            return self.folders[path]
         if path not in self.store:
             raise NextcloudException(404, "Not Found")
         return path
@@ -455,6 +470,20 @@ def test_process_files_goes_on_when_a_notification_fails(monkeypatch, caplog, ha
     assert "Could not notify" in caplog.text
 
 
+def make_readable_nc(monkeypatch, folder=None) -> MagicMock:
+    """Return a mocked ``NextcloudApp`` for a readable ``/notes.txt``; ``folder`` is as in ``make_nc``."""
+    nc = make_nc(folder=folder)
+    node = nc.files.by_id.return_value
+    node.is_dir = False
+    node.name = "notes.txt"
+    node.user_path = "/notes.txt"
+    node.info.size = 10
+    nc.files.download.return_value = b"Hi John"
+    monkeypatch.setattr(main, "redact_text", lambda text, **kwargs: text)
+    monkeypatch.setattr(batch, "pseudonymize_text", lambda text, **kwargs: (text, {"<PERSON_1>": "John"}))
+    return nc
+
+
 def make_action_nc(monkeypatch, raising_in: str) -> MagicMock:
     """Return a mocked ``NextcloudApp`` for a readable ``/notes.txt`` whose step ``raising_in`` raises a decode error.
 
@@ -495,6 +524,74 @@ def test_files_action_reports_a_decode_error_after_the_decoding_as_a_failure(mon
 
     nc.log.assert_called_once()
     nc.notifications.create.assert_called_once_with(subject, "An unexpected error occurred.")
+
+
+@pytest.mark.parametrize(
+    ("handler", "verb", "subject", "done"),
+    [
+        (main.redact_file, "redacting", "Could not redact notes.txt", "redacted"),
+        (main.pseudonymize_file, "pseudonymizing", "Could not pseudonymize notes.txt", "pseudonymized"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("folder", "logged_before_the_warning"),
+    [
+        pytest.param(SimpleNamespace(is_creatable=False), [], id="folder allows no copy"),
+        pytest.param(
+            NextcloudException(404, "Not Found"),
+            [(logging.DEBUG, "The folder of /notes.txt cannot be read: [404] Not Found")],
+            id="folder cannot be read",
+        ),
+    ],
+)
+def test_file_action_asks_the_folder_before_it_reads_the_file(
+    monkeypatch, caplog, handler, verb, subject, done, folder, logged_before_the_warning
+):
+    """Where no copy can be written next to the file, nothing is read or written and the user learns why."""
+    nc = make_readable_nc(monkeypatch, folder)
+    sentence = f"No file can be created in this folder, so no {done} copy can be written."
+
+    with caplog.at_level(logging.DEBUG, logger="main"):
+        handler(nc, make_file_info())
+
+    nc.files.download.assert_not_called()
+    nc.files.upload.assert_not_called()
+    nc.notifications.create.assert_called_once_with(subject, sentence)
+    assert [(r.levelno, r.getMessage()) for r in caplog.records if r.name == "main"] == [
+        *logged_before_the_warning,
+        (logging.WARNING, f"Not {verb} /notes.txt: no file can be created in this folder"),
+    ]
+
+
+def test_file_action_does_not_blame_the_folder_for_a_lookup_that_fails(monkeypatch):
+    """The lookup of the folder failing with another status than 404 is raised: the action ends as any failure does."""
+    nc = make_readable_nc(monkeypatch, NextcloudException(503, "Server error"))
+
+    main.pseudonymize_file(nc, make_file_info())
+
+    nc.files.download.assert_not_called()
+    nc.notifications.create.assert_called_once_with("Could not pseudonymize notes.txt", "An unexpected error occurred.")
+    nc.log.assert_called_once_with(LogLvl.ERROR, "Failed to pseudonymize file 42: [503] Server error")
+
+
+@pytest.mark.parametrize(
+    ("handler", "written", "announced"),
+    [
+        (main.redact_file, ["/notes (redacted).txt"], "Redacted copy of notes.txt saved as notes (redacted).txt"),
+        (
+            main.pseudonymize_file,
+            ["/notes (pseudonymized).txt", "/notes (pseudonymized).txt.mapping.json"],
+            "Pseudonymized copy of notes.txt saved as notes (pseudonymized).txt",
+        ),
+    ],
+)
+def test_file_action_writes_the_copy_where_the_folder_allows_one(monkeypatch, handler, written, announced):
+    nc = make_readable_nc(monkeypatch)
+
+    handler(nc, make_file_info())
+
+    assert [call.args[0] for call in nc.files.upload.call_args_list] == written
+    assert [call.args[0] for call in nc.notifications.create.call_args_list] == [announced]
 
 
 def test_enabled_handler_registers_features(events):

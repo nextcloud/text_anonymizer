@@ -10,7 +10,7 @@ import batch
 import main
 import pytest
 from config import Settings
-from nc_py_api import NextcloudException
+from fakes import find_the_root_folder
 from presidio_analyzer import EntityRecognizer, Pattern, PatternRecognizer, RecognizerResult
 from presidio_anonymizer import AnonymizerEngine
 from spacy.util import is_package
@@ -492,7 +492,7 @@ def test_files_action_lets_the_text_decide_the_language(monkeypatch):
         files=SimpleNamespace(
             by_id=lambda file_id: node,
             listdir=lambda path: [node],
-            by_path=lambda path: (_ for _ in ()).throw(NextcloudException(404, "Not Found")),
+            by_path=find_the_root_folder,
             download=lambda node: LETTER.encode(),
             upload=lambda path, text: uploaded.append((path, text)) or SimpleNamespace(file_id="00000099ocinstance"),
         ),
@@ -518,7 +518,7 @@ def test_pseudonymize_action_lets_the_text_decide_the_language(monkeypatch):
     nc = SimpleNamespace(
         files=SimpleNamespace(
             by_id=lambda file_id: node,
-            by_path=lambda path: (_ for _ in ()).throw(NextcloudException(404, "Not Found")),
+            by_path=find_the_root_folder,
             download=lambda node: LETTER.encode(),
             upload=lambda path, text: uploaded.append((path, text)),
         ),

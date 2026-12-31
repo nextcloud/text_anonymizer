@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from nc_py_api import NextcloudException
 from presidio_analyzer import RecognizerResult
 from presidio_anonymizer import AnonymizerEngine
 
@@ -53,3 +54,10 @@ def make_async_nc() -> MagicMock:
     nc.providers.task_processing.next_task = AsyncMock()
     nc.log = AsyncMock()
     return nc
+
+
+def find_the_root_folder(path: str):
+    """``files.by_path`` for a stand-in whose file lies in the root: the root is found and allows a copy."""
+    if path == "/":
+        return SimpleNamespace(is_creatable=True)
+    raise NextcloudException(404, "Not Found")
