@@ -873,14 +873,39 @@ tqdm = ["tqdm"]
 
 [[package]]
 name = "gliner"
-version = "0.2.30"
+version = "0.2.31"
 description = "Generalist model for NER (Extract any entity types from texts)"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "gliner-0.2.30-py3-none-any.whl", hash = "sha256:ab5d43a8f1c69e76ed296ee6ad5e4c438060ef1c4484fd9c26b21598fbae4865"},
-    {file = "gliner-0.2.30.tar.gz", hash = "sha256:836374222a1e27ae044b3fd07e12f52cb327e1a268de092371a4190a90ee6bf5"},
+    {file = "gliner-0.2.31-cp310-cp310-macosx_10_9_x86_64.whl", hash = "sha256:7c2b88cd07010b7e894bcaccf63f1dca1f0e7173897ba9f5f05bc023d96e1bc4"},
+    {file = "gliner-0.2.31-cp310-cp310-macosx_11_0_arm64.whl", hash = "sha256:07d79ed04f48cdd2fe48f62ddc82030a7e64d1ec5dd063058a42509953b371e7"},
+    {file = "gliner-0.2.31-cp310-cp310-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:9e2e442851c2b9938f8c3502215890f9898fd9137521c11a9a8ecbaae6580b1a"},
+    {file = "gliner-0.2.31-cp310-cp310-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:5297f198f1b61e0a514c2873906fb6264af6c18b5bb6f3d15c0216b003c1e6a1"},
+    {file = "gliner-0.2.31-cp310-cp310-win_amd64.whl", hash = "sha256:660e612143803ad08fb71db6a77ca91b8c03a6d52932193d630fb4da3ea07581"},
+    {file = "gliner-0.2.31-cp311-cp311-macosx_10_9_x86_64.whl", hash = "sha256:377fb4406f06cfb15c80394ffef938b85fd7ee26ad3bc3d22ecb2f9c2f984c3a"},
+    {file = "gliner-0.2.31-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:ea9a0bd73ef937cb26833654a7cd8177f1b01ca9a9496debf33b48de5cb68313"},
+    {file = "gliner-0.2.31-cp311-cp311-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b631c3d25d039db7f852b3a336192e55543eac9769311f28b5fa7632ecf439e8"},
+    {file = "gliner-0.2.31-cp311-cp311-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:3e6f33d21950fd37017bb6157d4f35f0f6056085a038d306ee43efd816c0f72c"},
+    {file = "gliner-0.2.31-cp311-cp311-win_amd64.whl", hash = "sha256:c134f7bc3e49eaee5b6661cd9ebd0056660b26fd24c1f7294e54c45e96d9696c"},
+    {file = "gliner-0.2.31-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:230b7052c49f70046060ecc6e35684afbbcece6bc26409197d859adc458d47c9"},
+    {file = "gliner-0.2.31-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:f8ea2d9283b764ec55ece0ef979bd33f871e5cf39b4f3051ed972875228967b7"},
+    {file = "gliner-0.2.31-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:732e18e80a26a77945d3c27bdbfb8b2357b401909438468579b1c983e4530cb3"},
+    {file = "gliner-0.2.31-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:e505d9cead1f206e24b77d2d8a8ff2b2e37d5d4680bd84c38da0042229ba680e"},
+    {file = "gliner-0.2.31-cp312-cp312-win_amd64.whl", hash = "sha256:9653740735a9520b3a8b198e8488679bdc9caa235b73d942eee64bf6022082e9"},
+    {file = "gliner-0.2.31-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:670a76cf162e2e0c0eed18873393e3f22c1a88c3c20a4ff3dc845c5c2ac6a479"},
+    {file = "gliner-0.2.31-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:3c436533475225eddbefeb5d37e0b07ea641e44a262cecfbbeebd1fa5598962b"},
+    {file = "gliner-0.2.31-cp313-cp313-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:87577fbae89436bd2b7131ea4215fe4230956644b785c73412276a081897cfdd"},
+    {file = "gliner-0.2.31-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:73639892351ac894797cdaeaa39d08538c59ddb6610c27cf988d97797fb3cccc"},
+    {file = "gliner-0.2.31-cp313-cp313-win_amd64.whl", hash = "sha256:30576ea916f55858f2d4fe8464d5cc288142c7622ab242d3966086f6ce8eca9c"},
+    {file = "gliner-0.2.31-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:8d575dc1d5051d41432b50619d243805e5bb91bc700ae20ebd0d723bb04f2952"},
+    {file = "gliner-0.2.31-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:0c8d08506e89b62742a17286e9c44055140da044526ce7fe97f3001a0c62254f"},
+    {file = "gliner-0.2.31-cp314-cp314-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:f00931f504d06664edb22ae8a8723a21213e806dabc2d7eac7333f579ee1f563"},
+    {file = "gliner-0.2.31-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:c00fdd97abc036f5f198d9fa264383a487bcdd9a8fb1c149a206768ccf713f63"},
+    {file = "gliner-0.2.31-cp314-cp314-win_amd64.whl", hash = "sha256:09611180f8050923bf5fbd61e319ca7ff07c75bc6fad89bb38967a0b1ef103fa"},
+    {file = "gliner-0.2.31-py3-none-any.whl", hash = "sha256:0996abd81c7f24559c0d92274417d597898462d6e496c46645fc8e7a360237bc"},
+    {file = "gliner-0.2.31.tar.gz", hash = "sha256:73db172918d29eae67b923f8c5be58d483855426a0ff653093b0015719c5869d"},
 ]
 
 [package.dependencies]
@@ -891,7 +916,7 @@ safetensors = "*"
 sentencepiece = "*"
 torch = ">=2.0.0"
 tqdm = "*"
-transformers = ">=4.51.3,<5.23.0"
+transformers = ">=4.51.3,<5.28.0"
 
 [package.extras]
 gpu = ["onnxruntime-gpu"]
@@ -4522,4 +4547,4 @@ test = ["pytest", "pytest-cov"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<3.15"
-content-hash = "3b42ea86e0d9ff0f5bb016547b3699343d975c46995b3722e9a453e9ed6c7108"
+content-hash = "d677b9757ee5dc30b9ee5a859d964d5d0ac831bd38ad063f3dd5c0a60c431f7a"
